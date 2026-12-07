@@ -83,13 +83,9 @@ RUN groupadd -g 1001 onyx && \
 # libxmlsec1-openssl is the runtime counterpart to the build-time libxmlsec1-dev
 # postgresql-client for easy manual tests
 # procps so kubernetes exec sessions can use ps aux for debugging
-# Upgrade libc6 and openssl to patch critical CVEs (CVE-2026-5450, CVE-2026-75803, CVE-2026-34182)
+# Upgrade base packages (libc6, openssl, zlib, sqlite3, pcre2, etc.) to patch CVEs
 RUN apt-get update && \
-    apt-get --only-upgrade install -y \
-        libc6 \
-        openssl \
-        libssl3t64 \
-        && \
+    apt-get upgrade -y && \
     apt-get install -y \
         curl \
         zip \
@@ -105,6 +101,7 @@ RUN apt-get update && \
         tini \
         libjemalloc2 \
         libxmlsec1-openssl \
+        libatomic1 \
         && \
     rm -rf /var/lib/apt/lists/* && \
     apt-get clean
