@@ -78,3 +78,59 @@ def test_eea_set_turn_output(mock_function_span, mock_trace):
         input="What is the capital of France?",
         output="Paris",
     )
+
+
+@patch("onyx.tracing.framework.create.trace")
+@patch("onyx.tracing.framework.create.function_span")
+def test_eea_set_turn_output_multi_model_isolation(
+    mock_function_span: MagicMock, mock_trace: MagicMock
+) -> None:
+    import threading
+
+    # Stale thread-local data from an unrelated turn must never be used.
+    _eea_thread_local.turn_data = {
+        "user_message_id": 1,
+        "user_message": "stale question",
+        "user_email": "other@test.com",
+        "persona_name": "Other",
+        "session_id": "stale",
+    }
+
+    user_msg = MagicMock(spec=ChatMessage)
+    user_msg.id = 1000
+    user_msg.message = "Compare me"
+    eea_start_turn(
+        user_message=user_msg,
+        user_email="user@test.com",
+        persona_name="MyPersona",
+        session_id="sess",
+    )
+    # Simulate the request thread differing from the worker threads.
+    _eea_thread_local.turn_data = {"user_message_id": 1, "user_message": "stale"}
+
+    def _finish(msg_id: int, model: str) -> None:
+        msg = MagicMock(spec=ChatMessage)
+        msg.id = msg_id
+        msg.parent_message_id = 1000
+        msg.chat_session_id = "sess"
+        msg.model_display_name = model
+        msg.message = f"answer from {model}"
+        eea_set_turn_output(msg)
+
+    threads = [
+        threading.Thread(target=_finish, args=(2001, "model-a")),
+        threading.Thread(target=_finish, args=(2002, "model-b")),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert mock_trace.call_count == 2
+    metas = sorted(
+        (c[1]["metadata"] for c in mock_trace.call_args_list),
+        key=lambda m: m["assistant_message_id"],
+    )
+    assert [m["model"] for m in metas] == ["model-a", "model-b"]
+    assert [m["chat_session_id"] for m in metas] == ["sess:2001", "sess:2002"]
+    assert all(c[1]["workflow_name"] == "Compare me" for c in mock_trace.call_args_list)

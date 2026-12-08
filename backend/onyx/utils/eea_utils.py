@@ -194,12 +194,13 @@ def add_metadata_to_llm(llm, generation, user, user_message, chat_session):
 import threading
 from typing import Any
 
-# Thread-local storage for turn metadata.
-# threading.local() persists within the same thread, bridging eea_start_turn
-# and eea_set_turn_output. A session-backed dictionary serves as thread-safe fallback
-# when Onyx's worker/writer threadpool hops threads.
+# Turn metadata bridging eea_start_turn and eea_set_turn_output.
+# Keyed by user message id: every assistant message of a turn (N of them in
+# side-by-side multi-model runs) shares that parent, so lookups are exact and
+# non-destructive. threading.local() is a validated fallback only, since pooled
+# threads retain values from earlier turns.
 _eea_thread_local = threading.local()
-_eea_turn_data_by_session: dict[str, dict[str, Any]] = {}
+_eea_turn_data_by_user_message: dict[int, dict[str, Any]] = {}
 _eea_turn_data_lock = threading.Lock()
 
 
@@ -223,10 +224,10 @@ def eea_start_turn(
     }
     _eea_thread_local.turn_data = turn_data
     with _eea_turn_data_lock:
-        _eea_turn_data_by_session[str(session_id)] = turn_data
-        if len(_eea_turn_data_by_session) > 500:
-            for k in list(_eea_turn_data_by_session.keys())[:100]:
-                _eea_turn_data_by_session.pop(k, None)
+        _eea_turn_data_by_user_message[user_message.id] = turn_data
+        if len(_eea_turn_data_by_user_message) > 500:
+            for k in list(_eea_turn_data_by_user_message.keys())[:100]:
+                _eea_turn_data_by_user_message.pop(k, None)
 
 
 def eea_set_turn_output(assistant_message: ChatMessage) -> None:
@@ -237,10 +238,20 @@ def eea_set_turn_output(assistant_message: ChatMessage) -> None:
     The span is opened and closed synchronously here — no cross-context token
     issues possible. Call this once the final assistant answer is assembled.
     """
-    data: dict[str, Any] | None = getattr(_eea_thread_local, "turn_data", None)
-    if data is None and hasattr(assistant_message, "chat_session_id"):
+    parent_id = getattr(assistant_message, "parent_message_id", None)
+    data: dict[str, Any] | None = None
+    if isinstance(parent_id, int):
         with _eea_turn_data_lock:
-            data = _eea_turn_data_by_session.pop(str(assistant_message.chat_session_id), None)
+            data = _eea_turn_data_by_user_message.get(parent_id)
+    if data is None:
+        data = getattr(_eea_thread_local, "turn_data", None)
+        # Drop thread-local data that belongs to a different turn.
+        if (
+            data is not None
+            and isinstance(parent_id, int)
+            and data.get("user_message_id") != parent_id
+        ):
+            data = None
 
     print(f"EEA eea_set_turn_output called, data is None: {data is None}")
 
@@ -264,6 +275,10 @@ def eea_set_turn_output(assistant_message: ChatMessage) -> None:
             "trace_name": trace_name,
             "trace_input": data["user_message"],
         }
+        # Distinguishes side-by-side responses that share the same question.
+        model_display_name = getattr(assistant_message, "model_display_name", None)
+        if isinstance(model_display_name, str) and model_display_name:
+            metadata["model"] = model_display_name
 
         print(f"EEA: logging turn trace '{trace_name[:60]}' to Langfuse")
         # Creating a trace sets the top-level name in Langfuse

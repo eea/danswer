@@ -109,7 +109,6 @@ backend = [
     "RapidFuzz==3.14.5",
     "tiktoken==0.13.0",
     "timeago==1.0.16",
-    "unstructured==0.18.27",
     "unstructured-client==0.42.6",
     "zulip==0.8.2",
     "hubspot-api-client==11.1.0",
