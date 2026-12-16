@@ -362,8 +362,16 @@ def find_langfuse_trace(pg_logs):
     langfuse_traces = []
     page = 1
 
-    from langfuse.api.client import FernLangfuse
-    api = FernLangfuse(username = LANGFUSE_PUBLIC_KEY, password=LANGFUSE_SECRET_KEY, base_url=LANGFUSE_HOST)
+    if langfuse is not None:
+        api = langfuse.api
+    else:
+        from langfuse.api.client import LangfuseAPI
+
+        api = LangfuseAPI(
+            username=LANGFUSE_PUBLIC_KEY,
+            password=LANGFUSE_SECRET_KEY,
+            base_url=LANGFUSE_HOST or "",
+        )
 
     log_cnt = 0
     trace = None
@@ -398,10 +406,23 @@ def send_score_to_langfuse(feedback, db_session):
     if langfuse is None:
         return
 
-    pg_logs = find_id(feedback.chat_message_id, db_session)
-    trace = find_langfuse_trace(pg_logs)
+    try:
+        pg_logs = find_id(feedback.chat_message_id, db_session)
+        trace = find_langfuse_trace(pg_logs)
+        if trace is None:
+            logger.warning(
+                "EEA: no Langfuse trace found for chat_message_id=%s; skipping score",
+                feedback.chat_message_id,
+            )
+            return
 
-    score(trace, feedback)
+        score(trace, feedback)
+    except Exception:
+        logger.warning(
+            "EEA: failed to send feedback score to Langfuse for chat_message_id=%s",
+            getattr(feedback, "chat_message_id", None),
+            exc_info=True,
+        )
 
 def remove_by_selector(soup, selector):
     tag = soup.select_one("meta[name='remove_by_selector']")
