@@ -30,6 +30,7 @@ WORKDIR /app
 COPY package.json bun.lock tsconfig.json ./
 COPY lib/opal/ ./lib/opal/
 COPY lib/shared/ ./lib/shared/
+COPY vendor/ ./vendor/
 
 # Install dependencies. opal's `prepare` script builds dist/ as part of install.
 RUN bun install --frozen-lockfile
