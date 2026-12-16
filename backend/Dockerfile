@@ -118,10 +118,25 @@ RUN --mount=type=bind,source=requirements/default.txt,target=/requirements.txt \
 # launch site in the backend passes headless=True with no channel, so Playwright picks the shell.
 # Remove the flag if a call site ever needs a headed browser or a branded channel.
 ENV PLAYWRIGHT_BROWSERS_PATH="/app/.cache/ms-playwright"
-RUN --mount=type=secret,id=build_ca_bundle \
+# EEA: install Playwright browsers from vendored archives in playwright_cache/ so CI
+# builds work behind NeuVector / restricted egress without downloading from cdn.playwright.dev.
+RUN --mount=type=bind,source=playwright_cache,target=/tmp/playwright_cache \
+    --mount=type=secret,id=build_ca_bundle \
     if [ -f /run/secrets/build_ca_bundle ]; then \
         export NODE_EXTRA_CA_CERTS=/run/secrets/build_ca_bundle; \
     fi && \
+    python -c "import glob, io, os, pathlib, stat, zipfile; \
+base = pathlib.Path(os.environ['PLAYWRIGHT_BROWSERS_PATH']); \
+extract = lambda data, dest: [ \
+    (zf.extract(info, dest), (mode := info.external_attr >> 16) and not stat.S_ISDIR(mode) and os.chmod(dest / info.filename, mode & 0o777)) \
+    for zf in [zipfile.ZipFile(io.BytesIO(data))] for info in zf.infolist() \
+]; \
+chrome_dir = base / 'chromium_headless_shell-1259'; chrome_dir.mkdir(parents=True, exist_ok=True); \
+extract(b''.join(open(p, 'rb').read() for p in sorted(glob.glob('/tmp/playwright_cache/chrome-headless-shell-1259-linux64.zip.part.*'))), chrome_dir); \
+(chrome_dir / 'INSTALLATION_COMPLETE').touch(); \
+ffmpeg_dir = base / 'ffmpeg-1013'; ffmpeg_dir.mkdir(parents=True, exist_ok=True); \
+extract(open('/tmp/playwright_cache/ffmpeg-1013-linux.zip', 'rb').read(), ffmpeg_dir); \
+(ffmpeg_dir / 'INSTALLATION_COMPLETE').touch()" && \
     playwright install --only-shell chromium && \
     version="$("${PLAYWRIGHT_BROWSERS_PATH}"/chromium_headless_shell-*/chrome-*/chrome-headless-shell --version | grep -oE '[0-9]+(\.[0-9]+){3}')" && \
     printf '{\n  "bomFormat": "CycloneDX",\n  "specVersion": "1.5",\n  "version": 1,\n  "components": [{\n    "type": "application",\n    "name": "chrome",\n    "version": "%s",\n    "cpe": "cpe:2.3:a:google:chrome:%s:*:*:*:*:*:*:*"\n  }]\n}\n' \
