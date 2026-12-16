@@ -2,20 +2,21 @@
 documents materialize at most one DRIVE_CONVERSION_BATCH_SIZE chunk at a time,
 and hierarchy-deferred files wait for their ancestor node before converting."""
 
-from collections.abc import Callable
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import cast
-from unittest.mock import MagicMock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from onyx.connectors.google_drive.connector import GoogleDriveConnector
-from onyx.connectors.google_drive.models import DriveRetrievalStage
-from onyx.connectors.google_drive.models import GoogleDriveCheckpoint
-from onyx.connectors.google_drive.models import RetrievedDriveFile
-from onyx.connectors.models import Document
-from onyx.connectors.models import HierarchyNode
-from onyx.utils.threadpool_concurrency import ThreadSafeDict
-from onyx.utils.threadpool_concurrency import ThreadSafeSet
+from onyx.connectors.google_drive.models import (
+    DriveRetrievalStage,
+    GoogleDriveCheckpoint,
+    RetrievedDriveFile,
+)
+from onyx.connectors.google_drive.source_operations import (
+    GoogleDriveSourceOperations,
+)
+from onyx.connectors.models import Document, HierarchyNode
+from onyx.utils.threadpool_concurrency import ThreadSafeDict, ThreadSafeSet
 
 _BATCH = 10
 _CONN_MODULE = "onyx.connectors.google_drive.connector"
@@ -23,7 +24,7 @@ _CONN_MODULE = "onyx.connectors.google_drive.connector"
 
 def _make_connector() -> GoogleDriveConnector:
     connector = GoogleDriveConnector(include_my_drives=True)
-    connector._creds = MagicMock()
+    connector._ops = MagicMock(spec=GoogleDriveSourceOperations)
     connector._primary_admin_email = "admin@example.com"
     connector.exclude_domain_link_only = False
     connector._retrieved_folder_and_drive_ids = set()
@@ -35,7 +36,7 @@ def _make_checkpoint() -> GoogleDriveCheckpoint:
         retrieved_folder_and_drive_ids=set(),
         completion_stage=DriveRetrievalStage.DONE,
         completion_map=ThreadSafeDict(),
-        all_retrieved_file_ids=set(),
+        retrieved_drive_file_ids=set(),
         has_more=False,
     )
 
@@ -180,7 +181,9 @@ def test_defers_documents_until_ancestor_available() -> None:
         if not called:
             called = True
             return []
-        seen_hierarchy_node_raw_ids = kwargs["seen_hierarchy_node_raw_ids"]
+        seen_hierarchy_node_raw_ids = cast(
+            ThreadSafeSet[str], kwargs["seen_hierarchy_node_raw_ids"]
+        )
         assert isinstance(seen_hierarchy_node_raw_ids, ThreadSafeSet)
         seen_hierarchy_node_raw_ids.add(parent_id)
         return [MagicMock(spec=HierarchyNode, raw_node_id=parent_id)]

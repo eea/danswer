@@ -5,30 +5,31 @@
  */
 
 import {
-  EndpointPolicy,
+  ActionPolicy,
   ExternalAppAdminResponse,
   ExternalAppType,
 } from "@/app/craft/v1/apps/registry";
 import { BUILD_API_BASE } from "@/app/craft/v1/constants";
+import type { ErrorResponseBody } from "@/lib/fetcher";
 
 async function readErrorDetail(
   res: Response,
   fallback: string
 ): Promise<string> {
-  const data = (await res.json().catch(() => ({}))) as { detail?: string };
+  const data: ErrorResponseBody = await res.json().catch(() => ({}));
   return data.detail ?? `${fallback} (HTTP ${res.status}).`;
 }
 
 interface CreateBuiltInExternalAppBody {
+  enabled?: boolean;
+  users_can_manage_policies?: boolean;
   name: string;
-  description: string;
   app_type: ExternalAppType;
   upstream_url_patterns: string[];
   auth_template: Record<string, string>;
   organization_credentials: Record<string, string>;
-  enabled: boolean;
   // Full replace when present; omit to default every action to ASK.
-  action_policies?: Record<string, EndpointPolicy>;
+  action_policies?: Record<string, ActionPolicy>;
 }
 
 /**
@@ -51,44 +52,25 @@ export async function createBuiltInExternalApp(
 }
 
 interface CreateCustomExternalAppInput {
+  enabled?: boolean;
+  users_can_manage_policies?: boolean;
   name: string;
-  description: string;
   upstream_url_patterns: string[];
   auth_template: Record<string, string>;
   organization_credentials: Record<string, string>;
-  enabled: boolean;
-  /** Required — the skill bundle whose filename becomes the app slug. */
-  bundle: File;
 }
 
 /**
- * Create a CUSTOM external app (`POST /admin/apps/custom`). Multipart so the
- * bundle can be uploaded; structured fields are JSON-encoded form strings.
- * Field edits go through {@link updateExternalApp}; bundle replacement through
- * {@link replaceCustomAppBundle}.
+ * Create a CUSTOM external app (`POST /admin/apps/custom`). Skill content is
+ * created and managed independently through the Skills experience.
  */
 export async function createCustomExternalApp(
   input: CreateCustomExternalAppInput
 ): Promise<ExternalAppAdminResponse> {
-  const form = new FormData();
-  form.append("name", input.name);
-  form.append("description", input.description);
-  form.append("enabled", String(input.enabled));
-  form.append(
-    "upstream_url_patterns",
-    JSON.stringify(input.upstream_url_patterns)
-  );
-  form.append("auth_template", JSON.stringify(input.auth_template));
-  form.append(
-    "organization_credentials",
-    JSON.stringify(input.organization_credentials)
-  );
-  form.append("bundle", input.bundle);
-
-  // No explicit Content-Type — the browser sets the multipart boundary.
   const res = await fetch(`${BUILD_API_BASE}/admin/apps/custom`, {
     method: "POST",
-    body: form,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
   });
   if (!res.ok) {
     throw new Error(await readErrorDetail(res, "Save failed"));
@@ -96,44 +78,25 @@ export async function createCustomExternalApp(
   return res.json();
 }
 
-/**
- * Replace a custom app's bundle bytes, keeping its slug
- * (`PUT /admin/apps/{id}/bundle`). The only multipart channel for edits; all
- * other field edits go through {@link updateExternalApp}.
- */
-export async function replaceCustomAppBundle(
-  id: number,
-  bundle: File
-): Promise<ExternalAppAdminResponse> {
-  const form = new FormData();
-  form.append("bundle", bundle);
-
-  const res = await fetch(`${BUILD_API_BASE}/admin/apps/${id}/bundle`, {
-    method: "PUT",
-    body: form,
-  });
-  if (!res.ok) {
-    throw new Error(await readErrorDetail(res, "Bundle replace failed"));
-  }
-  return res.json();
-}
-
 interface UpdateExternalAppBody {
+  users_can_manage_policies?: boolean;
   // Every field is optional; omit to leave the stored value untouched.
   enabled?: boolean;
   name?: string;
-  description?: string;
   upstream_url_patterns?: string[];
   auth_template?: Record<string, string>;
   organization_credentials?: Record<string, string>;
   // Full replace when present; omit to leave stored policies untouched.
-  action_policies?: Record<string, EndpointPolicy>;
+  action_policies?: Record<string, ActionPolicy>;
+  // Full replacement of the app's custom-skill associations. Provider-owned
+  // built-in skills are preserved by the backend.
+  associated_skill_ids?: string[];
 }
 
 /**
  * Partial update of any app (PATCH /admin/apps/{id}). For Onyx-managed built-ins
- * the gateway-config fields are ignored server-side (only enablement + policies
- * apply); a custom app's bundle bytes go through {@link replaceCustomAppBundle}.
+ * the gateway-config fields are ignored server-side (only policies
+ * apply).
  */
 export async function updateExternalApp(
   id: number,
@@ -150,17 +113,6 @@ export async function updateExternalApp(
   return res.json();
 }
 
-/**
- * Toggle `enabled` without touching credentials or stored policies — works the
- * same for built-in and custom apps via the PATCH endpoint.
- */
-export async function setExternalAppEnabled(
-  app: ExternalAppAdminResponse,
-  enabled: boolean
-): Promise<ExternalAppAdminResponse> {
-  return updateExternalApp(app.id, { enabled });
-}
-
 export async function deleteExternalApp(id: number): Promise<void> {
   const res = await fetch(`${BUILD_API_BASE}/admin/apps/${id}`, {
     method: "DELETE",
@@ -175,10 +127,11 @@ interface OAuthStartResponse {
 }
 
 export async function startExternalAppOAuth(
-  externalAppId: number
+  externalAppId: number,
+  returnPath?: string
 ): Promise<OAuthStartResponse> {
   const res = await fetch(
-    `${BUILD_API_BASE}/apps/${externalAppId}/oauth/start`
+    `${BUILD_API_BASE}/apps/${externalAppId}/oauth/start${returnPath ? `?${new URLSearchParams({ return_path: returnPath })}` : ""}`
   );
   if (!res.ok) {
     throw new Error(await readErrorDetail(res, "Failed to start OAuth"));
@@ -186,10 +139,16 @@ export async function startExternalAppOAuth(
   return res.json();
 }
 
+interface OAuthCallbackResponse {
+  success: boolean;
+  external_app_id: number;
+  return_path?: string | null;
+}
+
 export async function completeExternalAppOAuthCallback(
   code: string,
   state: string
-): Promise<void> {
+): Promise<OAuthCallbackResponse> {
   const res = await fetch(`${BUILD_API_BASE}/apps/oauth/callback`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -197,6 +156,31 @@ export async function completeExternalAppOAuthCallback(
   });
   if (!res.ok) {
     throw new Error(await readErrorDetail(res, "OAuth exchange failed"));
+  }
+  return res.json();
+}
+
+export type ConnectAppDecision = "connected" | "declined";
+
+/**
+ * Resolve a parked `connect_app` request. The api-server is blocking the
+ * agent's tool call on this decision: "connected" allows it, "declined" hands
+ * the agent a rejection result so it can choose an alternative.
+ */
+export async function postConnectAppDecision(
+  requestId: string,
+  decision: ConnectAppDecision
+): Promise<void> {
+  const res = await fetch(
+    `${BUILD_API_BASE}/apps/connect/${requestId}/decision`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision }),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res, "Failed to resolve connection"));
   }
 }
 
@@ -217,9 +201,14 @@ export async function upsertUserCredentials(
   }
 }
 
-/** "Disconnect" by clearing stored user credentials. */
 export async function disconnectUserFromApp(
   externalAppId: number
 ): Promise<void> {
-  return upsertUserCredentials(externalAppId, {});
+  const res = await fetch(
+    `${BUILD_API_BASE}/apps/${externalAppId}/credentials`,
+    { method: "DELETE" }
+  );
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res, "Failed to disconnect app"));
+  }
 }

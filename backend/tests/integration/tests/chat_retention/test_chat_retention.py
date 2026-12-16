@@ -1,9 +1,7 @@
 import os
 import time
 import uuid
-from datetime import datetime
-from datetime import timedelta
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 import httpx
@@ -13,21 +11,20 @@ from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 import ee.onyx.background.celery.tasks.ttl_management.tasks as ttl_tasks
-from onyx.configs.constants import CELERY_CHAT_TTL_DELETE_TASK_EXPIRES
-from onyx.configs.constants import OnyxRedisLocks
-from onyx.db.chat import delete_chat_session
-from onyx.db.chat import get_chat_sessions_older_than
+from onyx.configs.constants import CELERY_CHAT_TTL_DELETE_TASK_EXPIRES, OnyxRedisLocks
+from onyx.db.chat import delete_chat_session, get_chat_sessions_older_than
 from onyx.db.engine.sql_engine import get_session_with_current_tenant
-from onyx.db.models import ChatMessage
-from onyx.db.models import ChatSession
+from onyx.db.models import ChatMessage, ChatSession
 from onyx.redis.redis_pool import get_redis_client
 from shared_configs.contextvars import get_current_tenant_id
 from tests.integration.common_utils.managers.chat import ChatSessionManager
 from tests.integration.common_utils.managers.settings import SettingsManager
-from tests.integration.common_utils.test_models import DATestChatSession
-from tests.integration.common_utils.test_models import DATestLLMProvider
-from tests.integration.common_utils.test_models import DATestSettings
-from tests.integration.common_utils.test_models import DATestUser
+from tests.integration.common_utils.test_models import (
+    DATestChatSession,
+    DATestLLMProvider,
+    DATestSettings,
+    DATestUser,
+)
 
 RETENTION_SECONDS = 10
 
@@ -82,7 +79,7 @@ def _is_session_deleted(chat_session: DATestChatSession, user: DATestUser) -> bo
 
 
 @pytest.mark.skipif(
-    os.environ.get("ENABLE_PAID_ENTERPRISE_EDITION_FEATURES", "").lower() != "true",
+    os.environ.get("RUN_EE_TESTS", "").lower() != "true",
     reason="Chat retention tests are enterprise only",
 )
 def test_chat_retention(
@@ -128,7 +125,7 @@ def test_chat_retention(
 
 
 @pytest.mark.skipif(
-    os.environ.get("ENABLE_PAID_ENTERPRISE_EDITION_FEATURES", "").lower() != "true",
+    os.environ.get("RUN_EE_TESTS", "").lower() != "true",
     reason="Chat retention tests are enterprise only",
 )
 def test_chat_retention_uses_last_message_time(
@@ -225,17 +222,17 @@ def _run_perform_ttl(retention_days: int) -> None:
         ex=CELERY_CHAT_TTL_DELETE_TASK_EXPIRES,
     )
     result = ttl_tasks.perform_ttl_management_task.apply(
-        kwargs=dict(
-            retention_limit_days=retention_days,
-            chain_token=token,
-            tenant_id=tenant_id,
-        ),
+        kwargs={
+            "retention_limit_days": retention_days,
+            "chain_token": token,
+            "tenant_id": tenant_id,
+        },
     )
     assert result.successful(), f"TTL task failed: {result.traceback}"
 
 
 @pytest.mark.skipif(
-    os.environ.get("ENABLE_PAID_ENTERPRISE_EDITION_FEATURES", "").lower() != "true",
+    os.environ.get("RUN_EE_TESTS", "").lower() != "true",
     reason="Chat retention tests are enterprise only",
 )
 def test_perform_ttl_deletes_oldest_expired(
@@ -257,7 +254,7 @@ def test_perform_ttl_deletes_oldest_expired(
 
 
 @pytest.mark.skipif(
-    os.environ.get("ENABLE_PAID_ENTERPRISE_EDITION_FEATURES", "").lower() != "true",
+    os.environ.get("RUN_EE_TESTS", "").lower() != "true",
     reason="Chat retention tests are enterprise only",
 )
 def test_perform_ttl_continues_past_failing_session(

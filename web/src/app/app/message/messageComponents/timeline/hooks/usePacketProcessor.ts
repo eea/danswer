@@ -1,11 +1,15 @@
+/* oxlint-disable react-doctor/no-ref-current-in-render -- render-phase
+   incremental processing is the core design: the packet cursor makes
+   replays idempotent and consumers need the state in the same commit. */
 import { useRef, useState, useMemo, useCallback } from "react";
 import {
+  GeneratedImage,
   Packet,
   StreamingCitation,
   StopReason,
 } from "@/app/app/services/streamingModels";
-import { CitationMap } from "@/app/app/interfaces";
-import { OnyxDocument } from "@/lib/search/interfaces";
+import { CitationMap } from "@/app/app/types";
+import { OnyxDocument } from "@/lib/search/types";
 import {
   ProcessorState,
   GroupedPacket,
@@ -31,15 +35,13 @@ export interface UsePacketProcessorResult {
   stopPacketSeen: boolean;
   stopReason: StopReason | undefined;
   hasSteps: boolean;
-  expectedBranchesPerTurn: Map<number, number>;
-  isGeneratingImage: boolean;
-  generatedImageCount: number;
+  generatedImages: GeneratedImage[];
   // Whether final answer is coming (MESSAGE_START seen)
   finalAnswerComing: boolean;
   // Tool processing duration from backend (via MESSAGE_START packet)
   toolProcessingDuration: number | undefined;
 
-  // Completion: stopPacketSeen && renderComplete
+  // Completion: stopped, and the answer (if any) finished rendering
   isComplete: boolean;
 
   // Callbacks
@@ -145,14 +147,14 @@ export function usePacketProcessor(
     stopPacketSeen: state.stopPacketSeen,
     stopReason: state.stopReason,
     hasSteps: toolTurnGroups.length > 0,
-    expectedBranchesPerTurn: state.expectedBranches,
-    isGeneratingImage: state.isGeneratingImage,
-    generatedImageCount: state.generatedImageCount,
+    generatedImages: state.generatedImages,
     finalAnswerComing: state.finalAnswerComing,
     toolProcessingDuration: state.toolProcessingDuration,
 
-    // Completion: stopPacketSeen && renderComplete
-    isComplete: state.stopPacketSeen && renderComplete,
+    // Completion: the stream stopped, and the answer finished rendering or
+    // there is no answer to render
+    isComplete:
+      state.stopPacketSeen && (renderComplete || displayGroups.length === 0),
 
     // Callbacks
     onRenderComplete,

@@ -1,23 +1,21 @@
+import { redirect } from "@opal/navigation";
 import { User } from "@/lib/types";
-import {
-  getCurrentUserSS,
-  getAuthTypeMetadataSS,
-  AuthTypeMetadata,
-  getAuthUrlSS,
-} from "@/lib/userSS";
-import { redirect } from "next/navigation";
-import EmailPasswordForm from "../login/EmailPasswordForm";
-import SignInButton from "@/app/auth/login/SignInButton";
+import { getCurrentUserSS } from "@/lib/users/svcSS";
+import { getAuthTypeMetadataSS, getAuthUrlSS } from "@/lib/auth/svcSS";
+import { AuthTypeMetadata } from "@/lib/auth/types";
+import { EmailPasswordForm, SignInButton } from "@/lib/auth/components";
 import AuthFlowContainer from "@/components/auth/AuthFlowContainer";
 import ReferralSourceSelector from "./ReferralSourceSelector";
 import AuthErrorDisplay from "@/components/auth/AuthErrorDisplay";
-import Text from "@/refresh-components/texts/Text";
+import { Text } from "@opal/components";
 import { cn } from "@opal/utils";
-import { AuthType } from "@/lib/constants";
+import { getTranslations } from "next-intl/server";
+import { fetchAppName } from "@/lib/app/svcSS";
 
 const Page = async (props: {
   searchParams?: Promise<{ [key: string]: string | string[] | undefined }>;
 }) => {
+  const t = await getTranslations("auth");
   const searchParams = await props.searchParams;
   const nextUrl = Array.isArray(searchParams?.next)
     ? searchParams?.next[0]
@@ -41,11 +39,6 @@ const Page = async (props: {
     console.log(`Some fetch failed for the login page - ${e}`);
   }
 
-  // simply take the user to the home page if Auth is disabled
-  if (authTypeMetadata?.authType === AuthType.DISABLED) {
-    return redirect("/chat");
-  }
-
   // if user is already logged in, take them to the main app page
   if (currentUser && currentUser.is_active && !currentUser.is_anonymous_user) {
     if (!authTypeMetadata?.requiresVerification || currentUser.is_verified) {
@@ -53,17 +46,23 @@ const Page = async (props: {
     }
     return redirect("/auth/waiting-on-verification");
   }
-  const cloud = authTypeMetadata?.authType === AuthType.CLOUD;
+  const cloud = authTypeMetadata?.multiTenant === true;
 
-  // only enable this page if basic login is enabled
-  if (authTypeMetadata?.authType !== AuthType.BASIC && !cloud) {
+  // No auth metadata (backend unreachable), nothing to render here.
+  if (authTypeMetadata?.multiTenant !== false && !cloud) {
     return redirect("/app");
+  }
+
+  // Kill switch off: signup is refused by the backend, bounce to login.
+  if (!cloud && authTypeMetadata?.passwordAuthEnabled === false) {
+    return redirect("/auth/login");
   }
 
   let authUrl: string | null = null;
   if (cloud && authTypeMetadata) {
-    authUrl = await getAuthUrlSS(authTypeMetadata.authType, null);
+    authUrl = await getAuthUrlSS(authTypeMetadata.multiTenant, null);
   }
+  const appName = await fetchAppName();
 
   return (
     <AuthFlowContainer authState="signup">
@@ -71,7 +70,6 @@ const Page = async (props: {
 
       <>
         <div className="absolute top-10x w-full"></div>
-
         <div
           className={cn(
             "flex w-full flex-col justify-start",
@@ -79,26 +77,30 @@ const Page = async (props: {
           )}
         >
           <div className="w-full">
-            <Text as="p" headingH2 text05>
-              {cloud ? "Complete your sign up" : "Sign Up for AI Hub"}
+            <Text as="p" font="heading-headline" color="text-05">
+              {cloud
+                ? t("signup.cloudSignupHeading.title")
+                : t("signup.createAccountHeading.title")}
             </Text>
-            <Text as="p" text03>
-              Get started with AI Hub
+            <Text as="p" color="text-03">
+              {t("signup.subtitle.text", { appName })}
             </Text>
-
           </div>
           {cloud && authUrl && (
             <div className="w-full justify-center mt-6">
-              <SignInButton authorizeUrl={authUrl} authType={AuthType.CLOUD} />
+              <SignInButton authorizeUrl={authUrl} />
               <div className="flex items-center w-full my-4">
                 <div className="grow border-t border-border-01" />
-                <Text as="p" mainUiMuted text03 className="mx-2">
-                  or
-                </Text>
+                <div className="mx-2">
+                  <Text as="p" font="main-ui-muted" color="text-03">
+                    {t("signup.orDivider.text")}
+                  </Text>
+                </div>
                 <div className="grow border-t border-border-01" />
               </div>
             </div>
           )}
+
           {cloud && (
             <>
               <div className="w-full flex flex-col mb-3">
@@ -108,7 +110,7 @@ const Page = async (props: {
           )}
 
           <EmailPasswordForm
-            isSignup
+            label="create"
             shouldVerify={authTypeMetadata?.requiresVerification}
             nextUrl={nextUrl}
             defaultEmail={defaultEmail}

@@ -9,12 +9,11 @@ Contract under test (observed through the admin response's ``actions`` view):
   ``default_policy`` (Slack reads default to ``ALWAYS``, the write to ``ASK``);
 - a supplied map merges over the stored set: named actions update, unmentioned
   ones keep their value, and the full action set is unchanged;
-- an omitted map (``None`` — e.g. an enable toggle / rename) preserves choices;
+- an omitted map (``None`` — e.g. a rename) preserves choices;
 - clearing an override means sending that action explicitly as ``ASK``.
 """
 
-from onyx.db.enums import EndpointPolicy
-from onyx.db.enums import ExternalAppType
+from onyx.db.enums import ActionPolicy, ExternalAppType
 from onyx.external_apps.providers.slack import SlackAction
 from onyx.server.features.build.external_apps.models import ExternalAppAdminResponse
 from tests.integration.common_utils.managers.external_app import ExternalAppManager
@@ -26,12 +25,11 @@ _SLACK_URLS = [r"^https://slack\.com/api/.*$"]
 
 def _create_slack(
     admin_user: DATestUser,
-    action_policies: dict[str, EndpointPolicy] | None = None,
+    action_policies: dict[str, ActionPolicy] | None = None,
 ) -> ExternalAppAdminResponse:
     return ExternalAppManager.create(
         user_performing_action=admin_user,
         name="Slack",
-        description="Slack",
         upstream_url_patterns=list(_SLACK_URLS),
         auth_template=dict(_SLACK_AUTH),
         organization_credentials={},
@@ -43,13 +41,12 @@ def _create_slack(
 def _update_slack(
     admin_user: DATestUser,
     app_id: int,
-    action_policies: dict[str, EndpointPolicy] | None,
+    action_policies: dict[str, ActionPolicy] | None,
 ) -> ExternalAppAdminResponse:
     return ExternalAppManager.update(
         user_performing_action=admin_user,
         app_id=app_id,
         name="Slack",
-        description="Slack",
         upstream_url_patterns=list(_SLACK_URLS),
         auth_template=dict(_SLACK_AUTH),
         organization_credentials={},
@@ -58,11 +55,11 @@ def _update_slack(
     )
 
 
-def _states(resp: ExternalAppAdminResponse) -> dict[str, EndpointPolicy]:
+def _states(resp: ExternalAppAdminResponse) -> dict[str, ActionPolicy]:
     return {action.action_id: action.state for action in resp.actions}
 
 
-def _fetch_states(admin_user: DATestUser, app_id: int) -> dict[str, EndpointPolicy]:
+def _fetch_states(admin_user: DATestUser, app_id: int) -> dict[str, ActionPolicy]:
     """Re-read via the list endpoint, so assertions reflect persisted state, not
     just the create/update echo."""
     apps = ExternalAppManager.list_admin(user_performing_action=admin_user)
@@ -77,18 +74,18 @@ def test_create_returns_full_catalog_with_overrides(
     created = _create_slack(
         admin_user,
         action_policies={
-            SlackAction.MESSAGES_READ: EndpointPolicy.ALWAYS,
-            SlackAction.MESSAGES_WRITE: EndpointPolicy.DENY,
+            SlackAction.MESSAGES_READ: ActionPolicy.ALWAYS,
+            SlackAction.MESSAGES_WRITE: ActionPolicy.DENY,
         },
     )
 
     states = _states(created)
     # Overrides honoured; unset catalog actions fall back to their declared
     # default (Slack reads default to ALWAYS).
-    assert states[SlackAction.MESSAGES_READ.value] == EndpointPolicy.ALWAYS
-    assert states[SlackAction.MESSAGES_WRITE.value] == EndpointPolicy.DENY
-    assert states[SlackAction.CHANNELS_READ.value] == EndpointPolicy.ALWAYS
-    assert states[SlackAction.USERS_READ.value] == EndpointPolicy.ALWAYS
+    assert states[SlackAction.MESSAGES_READ.value] == ActionPolicy.ALWAYS
+    assert states[SlackAction.MESSAGES_WRITE.value] == ActionPolicy.DENY
+    assert states[SlackAction.CHANNELS_READ.value] == ActionPolicy.ALWAYS
+    assert states[SlackAction.USERS_READ.value] == ActionPolicy.ALWAYS
     # The same set persists across a fresh read.
     assert _fetch_states(admin_user, created.id) == states
 
@@ -103,38 +100,38 @@ def test_create_without_policies_yields_action_defaults(
     assert states  # the catalog is non-empty
     # No supplied policies → each action falls back to its declared default:
     # reads auto-approve (ALWAYS), the write requires approval (ASK).
-    assert states[SlackAction.CHANNELS_READ.value] == EndpointPolicy.ALWAYS
-    assert states[SlackAction.MESSAGES_READ.value] == EndpointPolicy.ALWAYS
-    assert states[SlackAction.USERS_READ.value] == EndpointPolicy.ALWAYS
-    assert states[SlackAction.SEARCH_READ.value] == EndpointPolicy.ALWAYS
-    assert states[SlackAction.MESSAGES_WRITE.value] == EndpointPolicy.ASK
+    assert states[SlackAction.CHANNELS_READ.value] == ActionPolicy.ALWAYS
+    assert states[SlackAction.MESSAGES_READ.value] == ActionPolicy.ALWAYS
+    assert states[SlackAction.USERS_READ.value] == ActionPolicy.ALWAYS
+    assert states[SlackAction.SEARCH_READ.value] == ActionPolicy.ALWAYS
+    assert states[SlackAction.MESSAGES_WRITE.value] == ActionPolicy.ASK
     assert _fetch_states(admin_user, created.id) == states
 
 
-def test_edit_merges_overrides_preserving_unmentioned(
+def test_edit_replaces_overrides_for_the_app(
     reset: None,  # noqa: ARG001
     admin_user: DATestUser,
 ) -> None:
     created = _create_slack(
         admin_user,
         action_policies={
-            SlackAction.MESSAGES_READ: EndpointPolicy.ALWAYS,
-            SlackAction.MESSAGES_WRITE: EndpointPolicy.DENY,
+            SlackAction.MESSAGES_READ: ActionPolicy.ALWAYS,
+            SlackAction.MESSAGES_WRITE: ActionPolicy.DENY,
         },
     )
 
-    # A partial map updates only the named action; the rest keep their value.
+    # A submitted map replaces saved overrides; omitted actions use defaults.
     edited = _update_slack(
         admin_user,
         created.id,
-        action_policies={SlackAction.CHANNELS_READ: EndpointPolicy.ALWAYS},
+        action_policies={SlackAction.CHANNELS_READ: ActionPolicy.ALWAYS},
     )
 
     states = _states(edited)
-    assert states[SlackAction.CHANNELS_READ.value] == EndpointPolicy.ALWAYS
-    assert states[SlackAction.MESSAGES_READ.value] == EndpointPolicy.ALWAYS
-    assert states[SlackAction.MESSAGES_WRITE.value] == EndpointPolicy.DENY
-    # The full action set is unchanged by the edit (no policy dropped or added).
+    assert states[SlackAction.CHANNELS_READ.value] == ActionPolicy.ALWAYS
+    assert states[SlackAction.MESSAGES_READ.value] == ActionPolicy.ALWAYS
+    assert states[SlackAction.MESSAGES_WRITE.value] == ActionPolicy.ASK
+    # Replacing choices does not change the action catalog.
     assert set(states) == set(_states(created))
     assert _fetch_states(admin_user, created.id) == states
 
@@ -145,15 +142,15 @@ def test_edit_omitting_policies_preserves_existing(
 ) -> None:
     created = _create_slack(
         admin_user,
-        action_policies={SlackAction.MESSAGES_WRITE: EndpointPolicy.DENY},
+        action_policies={SlackAction.MESSAGES_WRITE: ActionPolicy.DENY},
     )
 
-    # An edit that omits action_policies (e.g. an enable toggle / rename) must
+    # An edit that omits action_policies (e.g. a rename) must
     # not wipe the admin's stored choices.
     _update_slack(admin_user, created.id, action_policies=None)
 
     states = _fetch_states(admin_user, created.id)
-    assert states[SlackAction.MESSAGES_WRITE.value] == EndpointPolicy.DENY
+    assert states[SlackAction.MESSAGES_WRITE.value] == ActionPolicy.DENY
 
 
 def test_edit_with_explicit_ask_clears_override(
@@ -162,60 +159,33 @@ def test_edit_with_explicit_ask_clears_override(
 ) -> None:
     created = _create_slack(
         admin_user,
-        action_policies={SlackAction.MESSAGES_WRITE: EndpointPolicy.DENY},
+        action_policies={SlackAction.MESSAGES_WRITE: ActionPolicy.DENY},
     )
 
     # Clearing an override means naming the action explicitly as ASK.
     edited = _update_slack(
         admin_user,
         created.id,
-        action_policies={SlackAction.MESSAGES_WRITE: EndpointPolicy.ASK},
+        action_policies={SlackAction.MESSAGES_WRITE: ActionPolicy.ASK},
     )
 
-    assert _states(edited)[SlackAction.MESSAGES_WRITE.value] == EndpointPolicy.ASK
+    assert _states(edited)[SlackAction.MESSAGES_WRITE.value] == ActionPolicy.ASK
 
 
-def test_patch_sets_enablement_and_policies(
+def test_patch_sets_policies(
     reset: None,  # noqa: ARG001
     admin_user: DATestUser,
 ) -> None:
-    """The narrow PATCH endpoint (keyed only by id) toggles enablement and
-    merges policies the same way the upsert path does."""
+    """The PATCH endpoint merges policies the same way the upsert path does."""
     created = _create_slack(admin_user)
-    assert created.enabled is True
-
-    patched = ExternalAppManager.set_enablement(
-        user_performing_action=admin_user,
-        app_id=created.id,
-        enabled=False,
-        action_policies={SlackAction.MESSAGES_WRITE: EndpointPolicy.DENY},
-    )
-
-    assert patched.enabled is False
-    states = _states(patched)
-    assert states[SlackAction.MESSAGES_WRITE.value] == EndpointPolicy.DENY
-    # Unmentioned actions keep their declared default.
-    assert states[SlackAction.MESSAGES_READ.value] == EndpointPolicy.ALWAYS
-    assert _fetch_states(admin_user, created.id) == states
-
-
-def test_patch_omitting_policies_preserves_existing(
-    reset: None,  # noqa: ARG001
-    admin_user: DATestUser,
-) -> None:
-    """A bare enable/disable PATCH (no action_policies) must not clobber the
-    admin's stored choices."""
-    created = _create_slack(
+    patched = _update_slack(
         admin_user,
-        action_policies={SlackAction.MESSAGES_WRITE: EndpointPolicy.DENY},
+        created.id,
+        action_policies={SlackAction.MESSAGES_WRITE: ActionPolicy.DENY},
     )
 
-    ExternalAppManager.set_enablement(
-        user_performing_action=admin_user,
-        app_id=created.id,
-        enabled=False,
-        action_policies=None,
-    )
-
-    states = _fetch_states(admin_user, created.id)
-    assert states[SlackAction.MESSAGES_WRITE.value] == EndpointPolicy.DENY
+    states = _states(patched)
+    assert states[SlackAction.MESSAGES_WRITE.value] == ActionPolicy.DENY
+    # Unmentioned actions keep their declared default.
+    assert states[SlackAction.MESSAGES_READ.value] == ActionPolicy.ALWAYS
+    assert _fetch_states(admin_user, created.id) == states

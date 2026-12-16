@@ -1,6 +1,9 @@
 import { useMemo } from "react";
-import { TurnGroup } from "../transformers";
+import { useLocale, useTranslations } from "next-intl";
+import { TurnGroup } from "@/app/app/message/messageComponents/timeline/transformers";
+import { isDisplayPacket, isToolPacket } from "@/app/app/services/packetUtils";
 import {
+  Packet,
   PacketType,
   SearchToolPacket,
   StopReason,
@@ -10,6 +13,64 @@ import {
   formatSearchHeader,
   constructCurrentSearchState,
 } from "@/app/app/message/messageComponents/timeline/renderers/search/searchStateUtils";
+import type { TimelineTranslate } from "@/app/app/message/messageComponents/toolDisplayHelpers";
+
+/** Header text for the activity of one step, or null for no tool activity. */
+function stepHeaderText(
+  packets: Packet[],
+  t: TimelineTranslate,
+  locale: string
+): string | null {
+  const firstPacket = packets.find(
+    (packet) => isToolPacket(packet, false) || isDisplayPacket(packet)
+  );
+  if (!firstPacket) return null;
+
+  switch (firstPacket.obj.type) {
+    case PacketType.SEARCH_TOOL_START: {
+      const searchState = constructCurrentSearchState(
+        packets as SearchToolPacket[]
+      );
+      if (searchState.hasResults && !searchState.isInternetSearch) {
+        return t("header.reading.label");
+      }
+      if (searchState.isInternetSearch) {
+        return t("header.searchingWeb.label");
+      }
+      return formatSearchHeader(
+        searchState.sourceFilters,
+        searchState.timeFilter,
+        t,
+        locale
+      );
+    }
+    case PacketType.FETCH_TOOL_START:
+      return t("header.reading.label");
+    case PacketType.PYTHON_TOOL_START:
+      return t("header.executingCode.label");
+    case PacketType.IMAGE_GENERATION_TOOL_START:
+      return t("header.generatingImages.label");
+    case PacketType.FILE_READER_START:
+      return t("header.readingFile.label");
+    case PacketType.CUSTOM_TOOL_START: {
+      const toolName = (firstPacket.obj as CustomToolStart).tool_name;
+      return toolName
+        ? t("header.executingNamedTool.label", { toolName })
+        : t("header.executingTool.label");
+    }
+    case PacketType.MEMORY_TOOL_START:
+    case PacketType.MEMORY_TOOL_NO_ACCESS:
+      return t("header.updatingMemory.label");
+    case PacketType.REASONING_START:
+      return t("header.thinking.label");
+    case PacketType.DEEP_RESEARCH_PLAN_START:
+      return t("header.generatingPlan.label");
+    case PacketType.RESEARCH_AGENT_START:
+      return t("header.researching.label");
+    default:
+      return null;
+  }
+}
 
 export interface TimelineHeaderResult {
   headerText: string;
@@ -23,101 +84,33 @@ export interface TimelineHeaderResult {
  */
 export function useTimelineHeader(
   turnGroups: TurnGroup[],
-  stopReason?: StopReason,
-  isGeneratingImage?: boolean
+  stopReason?: StopReason
 ): TimelineHeaderResult {
+  const t = useTranslations("chat.messages.timeline");
+  const locale = useLocale();
+
   return useMemo(() => {
     const hasPackets = turnGroups.length > 0;
     const userStopped = stopReason === StopReason.USER_CANCELLED;
-
-    // If generating image with no tool packets, show image generation header
-    if (isGeneratingImage && !hasPackets) {
-      return { headerText: "Generating image...", hasPackets, userStopped };
-    }
+    const thinkingHeader = t("header.thinkingEllipsis.label");
 
     if (!hasPackets) {
-      return { headerText: "Thinking...", hasPackets, userStopped };
+      return { headerText: thinkingHeader, hasPackets, userStopped };
     }
 
     // Get the last (current) turn group
     const currentTurn = turnGroups[turnGroups.length - 1];
     if (!currentTurn) {
-      return { headerText: "Thinking...", hasPackets, userStopped };
+      return { headerText: thinkingHeader, hasPackets, userStopped };
     }
 
     const currentStep = currentTurn.steps[0];
     if (!currentStep?.packets?.length) {
-      return { headerText: "Thinking...", hasPackets, userStopped };
+      return { headerText: thinkingHeader, hasPackets, userStopped };
     }
 
-    const firstPacket = currentStep.packets[0];
-    if (!firstPacket) {
-      return { headerText: "Thinking...", hasPackets, userStopped };
-    }
-
-    const packetType = firstPacket.obj.type;
-
-    // Determine header based on packet type
-    if (packetType === PacketType.SEARCH_TOOL_START) {
-      const searchState = constructCurrentSearchState(
-        currentStep.packets as SearchToolPacket[]
-      );
-      let headerText: string;
-      if (searchState.hasResults && !searchState.isInternetSearch) {
-        headerText = "Reading";
-      } else if (searchState.isInternetSearch) {
-        headerText = "Searching the web";
-      } else {
-        // A source filter overrides the header with the connector(s).
-        headerText = formatSearchHeader(searchState.sourceFilters);
-      }
-      return { headerText, hasPackets, userStopped };
-    }
-
-    if (packetType === PacketType.FETCH_TOOL_START) {
-      return { headerText: "Reading", hasPackets, userStopped };
-    }
-
-    if (packetType === PacketType.PYTHON_TOOL_START) {
-      return { headerText: "Executing code", hasPackets, userStopped };
-    }
-
-    if (packetType === PacketType.IMAGE_GENERATION_TOOL_START) {
-      return { headerText: "Generating images", hasPackets, userStopped };
-    }
-
-    if (packetType === PacketType.FILE_READER_START) {
-      return { headerText: "Reading file", hasPackets, userStopped };
-    }
-
-    if (packetType === PacketType.CUSTOM_TOOL_START) {
-      const toolName = (firstPacket.obj as CustomToolStart).tool_name;
-      return {
-        headerText: toolName ? `Executing ${toolName}` : "Executing tool",
-        hasPackets,
-        userStopped,
-      };
-    }
-
-    if (
-      packetType === PacketType.MEMORY_TOOL_START ||
-      packetType === PacketType.MEMORY_TOOL_NO_ACCESS
-    ) {
-      return { headerText: "Updating memory...", hasPackets, userStopped };
-    }
-
-    if (packetType === PacketType.REASONING_START) {
-      return { headerText: "Thinking", hasPackets, userStopped };
-    }
-
-    if (packetType === PacketType.DEEP_RESEARCH_PLAN_START) {
-      return { headerText: "Generating plan", hasPackets, userStopped };
-    }
-
-    if (packetType === PacketType.RESEARCH_AGENT_START) {
-      return { headerText: "Researching", hasPackets, userStopped };
-    }
-
-    return { headerText: "Thinking...", hasPackets, userStopped };
-  }, [turnGroups, stopReason, isGeneratingImage]);
+    const headerText =
+      stepHeaderText(currentStep.packets, t, locale) ?? thinkingHeader;
+    return { headerText, hasPackets, userStopped };
+  }, [turnGroups, stopReason, t, locale]);
 }

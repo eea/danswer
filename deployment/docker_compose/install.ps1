@@ -314,7 +314,7 @@ function Show-OnyxHelp {
     $help += "`nUsage: .\install.ps1 [OPTIONS]`n"
     $help += "`nOptions:"
     $help += "`n  -IncludeCraft  Enable Onyx Craft (AI-powered web app building)"
-    $help += "`n  -Lite          Deploy Onyx Lite (no Vespa, Redis, or model servers)"
+    $help += "`n  -Lite          Deploy Onyx Lite (no OpenSearch, Redis, or model servers)"
     $help += "`n  -Local         Use existing config files instead of downloading from GitHub"
     $help += "`n  -Shutdown      Stop (pause) Onyx containers"
     $help += "`n  -DeleteData    Remove all Onyx data (containers, volumes, and files)"
@@ -926,6 +926,14 @@ function Main {
     if (-not (Ensure-OnyxFile $envTemplateDest "$($script:GitHubRawUrl)/env.template" "env.template")) { exit 1 }
     if (-not (Ensure-OnyxFile (Join-Path $script:InstallRoot "data\nginx\app.conf.template") "$($script:NginxBaseUrl)/app.conf.template" "nginx/app.conf.template")) { exit 1 }
     if (-not (Ensure-OnyxFile (Join-Path $script:InstallRoot "data\nginx\run-nginx.sh") "$($script:NginxBaseUrl)/run-nginx.sh" "nginx/run-nginx.sh")) { exit 1 }
+    foreach ($nginxInclude in @("mcp.conf.inc.template", "mcp_upstream.conf.inc.template", "webhook.conf.inc")) {
+        $nginxIncludePath = Join-Path $script:InstallRoot "data\nginx\$nginxInclude"
+        if ($Local -and -not (Test-Path $nginxIncludePath)) {
+            Print-Warning "nginx/$nginxInclude is missing. nginx starts without its routes."
+            continue
+        }
+        if (-not (Ensure-OnyxFile $nginxIncludePath "$($script:NginxBaseUrl)/$nginxInclude" "nginx/$nginxInclude")) { exit 1 }
+    }
     if (-not (Ensure-OnyxFile (Join-Path $script:InstallRoot "README.md") "$($script:GitHubRawUrl)/README.md" "README.md")) { exit 1 }
 
     $gitkeep = Join-Path $script:InstallRoot "data\nginx\local\.gitkeep"
@@ -996,8 +1004,6 @@ function Main {
         Set-EnvFileValue -Path $envFile -Key "IMAGE_TAG" -Value $version
         Print-Success "IMAGE_TAG set to $version"
         if ($script:LiteMode) { Set-EnvFileValue -Path $envFile -Key "COMPOSE_PROFILES" -Value "" }
-        Set-EnvFileValue -Path $envFile -Key "AUTH_TYPE" -Value "basic"
-        Print-Success "Basic authentication enabled"
         Set-EnvFileValue -Path $envFile -Key "USER_AUTH_SECRET" -Value "`"$(New-SecureSecret)`""
         Print-Success "Generated secure USER_AUTH_SECRET"
         if ($script:IncludeCraftMode) {
@@ -1007,7 +1013,7 @@ function Main {
             Print-Info "Onyx Craft disabled (use -IncludeCraft to enable)"
         }
         Print-Success ".env file created"
-        Print-Info "You can customize .env later for OAuth/SAML, AI models, domain settings, and Craft."
+        Print-Info "You can customize .env later for AI models, domain settings, and Craft."
     }
 
     # Clean up stale lite overlay if standard mode was selected
@@ -1037,6 +1043,9 @@ function Main {
             Download-OnyxFile "$pinnedBase/docker_compose/docker-compose.yml" $composeDest
             try { Download-OnyxFile "$pinnedBase/data/nginx/app.conf.template" (Join-Path $script:InstallRoot "data\nginx\app.conf.template") } catch {}
             try { Download-OnyxFile "$pinnedBase/data/nginx/run-nginx.sh" (Join-Path $script:InstallRoot "data\nginx\run-nginx.sh") } catch {}
+            foreach ($nginxInclude in @("mcp.conf.inc.template", "mcp_upstream.conf.inc.template", "webhook.conf.inc")) {
+                try { Download-OnyxFile "$pinnedBase/data/nginx/$nginxInclude" (Join-Path $script:InstallRoot "data\nginx\$nginxInclude") } catch {}
+            }
             if ($script:LiteMode) {
                 try { Download-OnyxFile "$pinnedBase/docker_compose/$($script:LiteComposeFile)" $liteOverlayPath } catch {}
             }
@@ -1112,7 +1121,7 @@ function Main {
     Print-Info "The first user created will automatically have admin privileges"
 
     if ($script:LiteMode) {
-        Print-Info "Running in Lite mode - Vespa, Redis, model servers, and background workers are NOT started."
+        Print-Info "Running in Lite mode - OpenSearch, Redis, model servers, and background workers are NOT started."
         Print-Info "Connectors and RAG search are disabled. LLM chat, tools, Projects still work."
     }
 

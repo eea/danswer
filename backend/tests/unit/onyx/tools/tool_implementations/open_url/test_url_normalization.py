@@ -6,9 +6,7 @@ from onyx.configs.constants import DocumentSource
 from onyx.tools.tool_implementations.open_url.open_url_tool import _url_lookup_variants
 from onyx.tools.tool_implementations.open_url.url_normalization import (
     _detect_source_type,
-)
-from onyx.tools.tool_implementations.open_url.url_normalization import normalize_url
-from onyx.tools.tool_implementations.open_url.url_normalization import (
+    normalize_url,
     normalize_url_candidates,
 )
 
@@ -248,12 +246,26 @@ def test_sharepoint_normalization(url: str, expected: str) -> None:
         ("https://gitlab.com/owner/repo", DocumentSource.GITLAB),
         ("https://example.sharepoint.com/sites/Site", DocumentSource.SHAREPOINT),
         ("https://workspace.slack.com/archives/C123/p456", DocumentSource.SLACK),
+        # Host match, not substring: a look-alike domain is not Slack.
+        ("https://notslack.com/archives/C123/p456", None),
         ("https://example.com/doc", None),  # Unknown source
     ],
 )
 def test_detect_source_type(url: str, expected_source: DocumentSource | None) -> None:
     """Test source type detection from URL patterns."""
     assert _detect_source_type(url) == expected_source
+
+
+def test_detect_source_type_follows_govslack(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With SLACK_API_URL on GovSlack, GovSlack links are Slack documents."""
+    from onyx.configs import slack_configs
+
+    monkeypatch.setattr(slack_configs, "SLACK_DOMAIN", "slack-gov.com")
+    assert (
+        _detect_source_type("https://acme.slack-gov.com/archives/C123/p456")
+        == DocumentSource.SLACK
+    )
+    assert _detect_source_type("https://workspace.slack.com/archives/C123/p456") is None
 
 
 @pytest.mark.parametrize(

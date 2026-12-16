@@ -2,9 +2,12 @@ dependencies:
 - name: cloudnative-pg
   repository: https://cloudnative-pg.github.io/charts
   version: 0.26.0
+- name: onyx-cnpg-crds
+  repository: file://../onyx-cnpg-crds
+  version: 0.1.0
 - name: opensearch
   repository: https://opensearch-project.github.io/helm-charts
-  version: 3.6.0
+  version: 3.11.0
 - name: ingress-nginx
   repository: https://kubernetes.github.io/ingress-nginx
   version: 4.13.3
@@ -19,6 +22,6 @@ dependencies:
   version: 5.4.0
 - name: code-interpreter
   repository: https://onyx-dot-app.github.io/python-sandbox/
-  version: 0.4.3
-digest: sha256:e3a28faa3b9274e7d70cbcb2d7e45685b028db6bad1b24425d4959ece89d7ca8
-generated: "2026-06-02T15:43:42.285202-07:00"
+  version: 0.4.10
+digest: sha256:cb9243bfcd3c430b16aa74d0d775df4100ede2ad0d744fdf840639454a54e867
+generated: "2026-11-30T12:31:08.748528-08:00"

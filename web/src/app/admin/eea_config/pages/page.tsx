@@ -5,9 +5,7 @@ import { AdminPageTitle } from "@/components/admin/Title";
 import { errorHandlingFetcher } from "@/lib/fetcher";
 //import {TableHeaderCell } from "@tremor/react";
 
-import { Text } from "@opal/components";
-import Button from "@/refresh-components/buttons/Button";
-import { Divider } from "@opal/components";
+import { Text, Button, Divider } from "@opal/components";
 
 import TableElement from "@opal/components/table/TableElement";
 import TableHeader from "@opal/components/table/TableHeader";
@@ -21,7 +19,7 @@ import { FiCpu, FiEdit } from "react-icons/fi";
 import useSWR from "swr";
 import { Form, Formik, Field } from "formik";
 import { TextFormField } from "@/components/Field";
-import { useToast } from "@/hooks/useToast";
+import { toast } from "@opal/layouts";
 import Link from "next/link";
 import { useState } from "react";
 import { DeleteButton } from "@/components/DeleteButton";
@@ -72,7 +70,6 @@ const PagesTable = ({
   refresh,
 }: PagesTableProps) => {
   const [page, setPage] = useState(1);
-  const { toast } = useToast();
 
   // sort by name for consistent ordering
   pages.sort((a, b) => {
@@ -181,8 +178,6 @@ const Page = () => {
     config_json = JSON.parse(data?.config);
   }
 
-  const { toast } = useToast();
-
   if (isLoading) {
     return <LoadingAnimation text="Loading" />;
   }
@@ -201,9 +196,7 @@ const Page = () => {
 
           <div className="flex mb-6">
             <Link href="/admin/eea_config/pages/new">
-              <Button color="green" className="ml-2 my-auto">
-                New Page
-              </Button>
+              <Button>New Page</Button>
             </Link>
           </div>
 

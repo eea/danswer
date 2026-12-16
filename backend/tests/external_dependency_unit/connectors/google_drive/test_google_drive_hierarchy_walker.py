@@ -29,42 +29,44 @@ After the planned fixes both tests should pass.
 """
 
 from collections.abc import Callable
-from datetime import datetime
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any
-from unittest.mock import Mock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
+from onyx.access.models import ExternalAccess
 from onyx.background.indexing.run_docfetching import cache_and_upsert_hierarchy_nodes
 from onyx.configs.app_configs import INDEX_BATCH_SIZE
 from onyx.configs.constants import DocumentSource
 from onyx.connectors.connector_runner import ConnectorRunner
 from onyx.connectors.google_drive.connector import GoogleDriveConnector
-from onyx.connectors.google_drive.models import DriveRetrievalStage
-from onyx.connectors.google_drive.models import GoogleDriveCheckpoint
-from onyx.connectors.google_drive.models import GoogleDriveFileType
-from onyx.connectors.google_drive.models import RetrievedDriveFile
-from onyx.connectors.interfaces import CheckpointedConnector
-from onyx.connectors.interfaces import CheckpointOutput
-from onyx.connectors.interfaces import SecondsSinceUnixEpoch
+from onyx.connectors.google_drive.models import (
+    DriveRetrievalStage,
+    GoogleDriveCheckpoint,
+    GoogleDriveFileType,
+    RetrievedDriveFile,
+)
+from onyx.connectors.google_drive.source_operations import (
+    GoogleDriveSourceOperations,
+)
+from onyx.connectors.interfaces import (
+    CheckpointedConnector,
+    CheckpointOutput,
+    SecondsSinceUnixEpoch,
+)
 from onyx.connectors.models import HierarchyNode as PydanticHierarchyNode
 from onyx.connectors.models import InputType
-from onyx.db.enums import AccessType
-from onyx.db.enums import ConnectorCredentialPairStatus
-from onyx.db.enums import HierarchyNodeType
-from onyx.db.hierarchy import ensure_source_node_exists
-from onyx.db.hierarchy import get_hierarchy_node_by_raw_id
-from onyx.db.hierarchy import get_source_hierarchy_node
-from onyx.db.models import Connector
-from onyx.db.models import ConnectorCredentialPair
-from onyx.db.models import Credential
-from onyx.db.models import HierarchyNode
-from onyx.utils.threadpool_concurrency import ThreadSafeDict
-from onyx.utils.threadpool_concurrency import ThreadSafeSet
+from onyx.db.enums import AccessType, ConnectorCredentialPairStatus, HierarchyNodeType
+from onyx.db.hierarchy import (
+    ensure_source_node_exists,
+    get_hierarchy_node_by_raw_id,
+    get_source_hierarchy_node,
+)
+from onyx.db.models import Connector, ConnectorCredentialPair, Credential, HierarchyNode
+from onyx.utils.threadpool_concurrency import ThreadSafeDict, ThreadSafeSet
 
 SOURCE = DocumentSource.GOOGLE_DRIVE
 ADMIN_EMAIL = "admin@example.com"
@@ -76,12 +78,12 @@ def _make_connector() -> GoogleDriveConnector:
     """Build a `GoogleDriveConnector` with the minimum surface needed to
     invoke `_get_new_ancestors_for_files`.
 
-    `get_drive_service` is module-level patched by callers; here we just set
-    the credential sentinel and admin email that the function reads.
+    Callers stub `_get_folder_metadata` and `_get_shared_drive_name`; here we
+    set a gateway sentinel and the admin email that the function reads.
     """
     connector = GoogleDriveConnector(include_shared_drives=True)
     connector._primary_admin_email = ADMIN_EMAIL
-    connector._creds = Mock(name="creds")
+    connector._ops = MagicMock(spec=GoogleDriveSourceOperations)
     return connector
 
 
@@ -148,7 +150,7 @@ class _PrecomputedHierarchyConnector(CheckpointedConnector[GoogleDriveCheckpoint
             retrieved_folder_and_drive_ids=set(),
             completion_stage=DriveRetrievalStage.DONE,
             completion_map=ThreadSafeDict(),
-            all_retrieved_file_ids=set(),
+            retrieved_drive_file_ids=set(),
             has_more=False,
         )
 
@@ -343,10 +345,6 @@ def test_off_by_one_batch_split_misparents_child(db_session: Session) -> None:
         connector = _make_connector()
 
         with (
-            patch(
-                "onyx.connectors.google_drive.connector.get_drive_service",
-                return_value=Mock(name="drive_service"),
-            ),
             patch.object(
                 connector,
                 "_get_folder_metadata",
@@ -364,7 +362,6 @@ def test_off_by_one_batch_split_misparents_child(db_session: Session) -> None:
                 fully_walked_hierarchy_node_raw_ids=ThreadSafeSet(),
                 failed_folder_ids_by_email=None,
                 permission_sync_context=None,
-                add_prefix=False,
             )
 
         assert len(new_nodes) == chain_len + 1, (
@@ -475,10 +472,6 @@ def test_cross_yield_walk_heals_misparented_child_via_stub(
         connector = _make_connector()
 
         with (
-            patch(
-                "onyx.connectors.google_drive.connector.get_drive_service",
-                return_value=Mock(name="drive_service"),
-            ),
             patch.object(
                 connector,
                 "_get_shared_drive_name",
@@ -496,7 +489,6 @@ def test_cross_yield_walk_heals_misparented_child_via_stub(
                     fully_walked_hierarchy_node_raw_ids=fully_walked,
                     failed_folder_ids_by_email=None,
                     permission_sync_context=None,
-                    add_prefix=False,
                 )
             _run_through_runner_and_persist(db_connector, db_credential, new_nodes_1)
 
@@ -524,7 +516,6 @@ def test_cross_yield_walk_heals_misparented_child_via_stub(
                     fully_walked_hierarchy_node_raw_ids=fully_walked,
                     failed_folder_ids_by_email=None,
                     permission_sync_context=None,
-                    add_prefix=False,
                 )
             _run_through_runner_and_persist(db_connector, db_credential, new_nodes_2)
 
@@ -546,6 +537,93 @@ def test_cross_yield_walk_heals_misparented_child_via_stub(
             "after a later walk discovered A. Stored parent_id is "
             f"{b_node.parent_id} (A id={a_node.id}, SOURCE id={source_node_id})."
         )
+    finally:
+        _cleanup_nodes(db_session, test_id)
+        _cleanup_cc_pair_triple(db_session, db_connector, db_credential)
+
+
+def test_walk_without_permissions_keeps_stored_folder_access(
+    db_session: Session,
+) -> None:
+    """Incremental runs and pruning walk ancestors without a permission
+    context, so they do not read folder permissions. Their folder and shared
+    drive nodes must carry no access, and the stored private access must stay.
+    """
+    test_id = "noperm_keep_access"
+    folder_id = f"{test_id}_FOLDER"
+    root_id = f"{test_id}_ROOT"
+    folders: dict[str, GoogleDriveFileType | None] = {
+        folder_id: _folder(folder_id, parent_id=root_id, drive_id=root_id),
+        root_id: _shared_drive_root(root_id),
+    }
+    file = _retrieved_file(
+        file_id=f"{test_id}_F", parent_id=folder_id, user_email=USER_X_EMAIL
+    )
+    private = ExternalAccess(
+        external_user_emails={USER_Y_EMAIL},
+        external_user_group_ids=set(),
+        is_public=False,
+    )
+
+    db_connector, db_credential, _cc_pair = _create_test_cc_pair_triple(db_session)
+
+    try:
+        ensure_source_node_exists(db_session, SOURCE, commit=True)
+
+        # A run that read permissions stored both nodes as private.
+        _run_through_runner_and_persist(
+            db_connector,
+            db_credential,
+            [
+                PydanticHierarchyNode(
+                    raw_node_id=root_id,
+                    raw_parent_id=None,
+                    display_name="TestSharedDrive",
+                    node_type=HierarchyNodeType.SHARED_DRIVE,
+                    external_access=private,
+                ),
+                PydanticHierarchyNode(
+                    raw_node_id=folder_id,
+                    raw_parent_id=root_id,
+                    display_name=folder_id,
+                    node_type=HierarchyNodeType.FOLDER,
+                    external_access=private,
+                ),
+            ],
+        )
+
+        connector = _make_connector()
+        with (
+            patch.object(
+                connector,
+                "_get_folder_metadata",
+                side_effect=_stub_metadata_lookup(folders),
+            ),
+            patch.object(
+                connector,
+                "_get_shared_drive_name",
+                return_value="TestSharedDrive",
+            ),
+        ):
+            new_nodes = connector._get_new_ancestors_for_files(
+                files=[file],
+                seen_hierarchy_node_raw_ids=ThreadSafeSet(),
+                fully_walked_hierarchy_node_raw_ids=ThreadSafeSet(),
+                failed_folder_ids_by_email=None,
+                permission_sync_context=None,
+            )
+
+        assert {node.raw_node_id for node in new_nodes} == {folder_id, root_id}
+        assert all(node.external_access is None for node in new_nodes)
+
+        _run_through_runner_and_persist(db_connector, db_credential, new_nodes)
+
+        db_session.expire_all()
+        for raw_id in (folder_id, root_id):
+            stored = get_hierarchy_node_by_raw_id(db_session, raw_id, SOURCE)
+            assert stored is not None
+            assert stored.is_public is False
+            assert stored.external_user_emails == [USER_Y_EMAIL]
     finally:
         _cleanup_nodes(db_session, test_id)
         _cleanup_cc_pair_triple(db_session, db_connector, db_credential)

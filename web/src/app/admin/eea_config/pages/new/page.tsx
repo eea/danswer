@@ -7,12 +7,10 @@ import BackButton from "@/refresh-components/buttons/BackButton";
 //import { DocumentSetCreationForm } from "../DocumentSetCreationForm";
 import { errorHandlingFetcher } from "@/lib/fetcher";
 import useSWR from "swr";
-import { useToast } from "@/hooks/useToast";
+import { toast } from "@opal/layouts";
 import { LoadingAnimation } from "@/components/Loading";
 import { FiCpu } from "react-icons/fi";
-// import { Text, Title, Button } from "@tremor/react";
-import Button from "@/refresh-components/buttons/Button";
-import { Text } from "@opal/components";
+import { Text, Button } from "@opal/components";
 
 import { Form, Formik, Field } from "formik";
 import { TextFormField } from "@/components/Field";
@@ -37,7 +35,6 @@ export default function Page(props: { params: Promise<{ pageTitle: string }> }) 
     let pages: any = config_json?.pages || {};
     initial_page_text = pages[initial_page_title];
   }
-  const { toast } = useToast();
   if (isLoading) {
     return <LoadingAnimation text="Loading" />;
   }
@@ -113,10 +110,8 @@ export default function Page(props: { params: Promise<{ pageTitle: string }> }) 
                 isTextArea={true}
               />
 
-              <div className="flex">
-                <Button type="submit" className="w-48 mx-auto">
-                  Submit
-                </Button>
+              <div className="flex justify-center">
+                <Button type="submit">Submit</Button>
               </div>
             </Form>
           </Formik>

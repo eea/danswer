@@ -1,10 +1,13 @@
 "use client";
 
+import { useTranslations } from "next-intl";
 import { markdown } from "@opal/utils";
 import { useSWRConfig } from "swr";
 import { useFormikContext } from "formik";
-import { InputDivider } from "@opal/layouts";
+import { InputDivider, toast } from "@opal/layouts";
+import { Tabs } from "@opal/components";
 import {
+  BifrostApiMode,
   LLMProviderFormProps,
   LLMProviderName,
   LLMProviderView,
@@ -14,7 +17,7 @@ import {
   useInitialValues,
   buildValidationSchema,
   BaseLLMFormValues,
-  mergeFetchedModelConfigurations,
+  withFetchedModels,
 } from "@/sections/modals/languageModels/utils";
 import { submitProvider } from "@/sections/modals/languageModels/svc";
 import { LLMProviderConfiguredSource } from "@/lib/analytics/utils";
@@ -26,8 +29,27 @@ import {
   ModelAccessField,
   ModalWrapper,
 } from "@/sections/modals/languageModels/shared";
-import { toast } from "@/hooks/useToast";
 import { refreshLlmProviderCaches } from "@/lib/languageModels/cache";
+
+const DEFAULT_API_MODE: BifrostApiMode = "chat_completions";
+const BIFROST_API_MODE_KEY = "bifrost_api_mode";
+
+const API_MODE_TABS = [
+  {
+    value: "chat_completions",
+    titleKey: "bifrost.apiMode.chatCompletions.label",
+    subtitle: "/v1/chat/completions",
+  },
+  {
+    value: "responses",
+    titleKey: "bifrost.apiMode.responses.label",
+    subtitle: "/v1/responses",
+  },
+] as const satisfies readonly {
+  value: BifrostApiMode;
+  titleKey: string;
+  subtitle: string;
+}[];
 
 interface BifrostModalValues extends BaseLLMFormValues {
   api_key: string;
@@ -43,7 +65,15 @@ function BifrostModalInternals({
   existingLlmProvider,
   isOnboarding,
 }: BifrostModalInternalsProps) {
+  const t = useTranslations("admin.languageModels.modals");
+  const tPlaceholders = useTranslations("common.placeholders");
   const formikProps = useFormikContext<BifrostModalValues>();
+  const { setFieldValue, values } = formikProps;
+
+  const mode =
+    (values.custom_config?.[BIFROST_API_MODE_KEY] as
+      | BifrostApiMode
+      | undefined) ?? DEFAULT_API_MODE;
 
   const isFetchDisabled = !formikProps.values.api_base;
 
@@ -56,27 +86,41 @@ function BifrostModalInternals({
     if (error) {
       throw new Error(error);
     }
-    formikProps.setFieldValue(
-      "model_configurations",
-      mergeFetchedModelConfigurations(
-        models,
-        formikProps.values.model_configurations
-      )
-    );
+    formikProps.setValues(withFetchedModels(models));
   };
 
   return (
     <>
+      <Tabs
+        value={mode}
+        onValueChange={(next) =>
+          setFieldValue("custom_config", {
+            ...values.custom_config,
+            [BIFROST_API_MODE_KEY]: next as BifrostApiMode,
+          })
+        }
+      >
+        <Tabs.List>
+          {API_MODE_TABS.map((tab) => (
+            <Tabs.Trigger
+              key={tab.value}
+              value={tab.value}
+              description={tab.subtitle}
+            >
+              {t(tab.titleKey)}
+            </Tabs.Trigger>
+          ))}
+        </Tabs.List>
+      </Tabs>
+
       <APIBaseField
-        subDescription="Paste your Bifrost gateway endpoint URL (including API version)."
-        placeholder="https://your-bifrost-gateway.com/v1"
+        subDescription={t("bifrost.apiBaseField.description")}
+        placeholder={tPlaceholders("bifrost.apiBase")}
       />
 
       <APIKeyField
         optional
-        subDescription={markdown(
-          "Paste your API key from [Bifrost](https://docs.getbifrost.ai/overview) to access your models."
-        )}
+        subDescription={markdown(t("bifrost.apiKeyField.description"))}
       />
 
       {!isOnboarding && (
@@ -108,7 +152,9 @@ export default function BifrostModal({
   shouldMarkAsDefault,
   onOpenChange,
   onSuccess,
+  analyticsSource,
 }: LLMProviderFormProps) {
+  const t = useTranslations("admin.languageModels.modals");
   const isOnboarding = variant === "onboarding";
   const { mutate } = useSWRConfig();
 
@@ -120,7 +166,18 @@ export default function BifrostModal({
     existingLlmProvider
   ) as BifrostModalValues;
 
-  const validationSchema = buildValidationSchema(isOnboarding, {
+  // useInitialValues drops custom_config, so seed it for submitProvider's
+  // custom_config_changed diff, preserving any other stored entries.
+  const initialMode =
+    (existingLlmProvider?.custom_config?.[BIFROST_API_MODE_KEY] as
+      | BifrostApiMode
+      | undefined) ?? DEFAULT_API_MODE;
+  initialValues.custom_config = {
+    ...existingLlmProvider?.custom_config,
+    [BIFROST_API_MODE_KEY]: initialMode,
+  };
+
+  const validationSchema = buildValidationSchema(t, isOnboarding, {
     apiBase: true,
   });
 
@@ -133,9 +190,12 @@ export default function BifrostModal({
       validationSchema={validationSchema}
       onSubmit={async (values, { setSubmitting, setStatus }) => {
         await submitProvider({
-          analyticsSource: isOnboarding
-            ? LLMProviderConfiguredSource.CHAT_ONBOARDING
-            : LLMProviderConfiguredSource.ADMIN_PAGE,
+          t,
+          analyticsSource:
+            analyticsSource ??
+            (isOnboarding
+              ? LLMProviderConfiguredSource.CHAT_ONBOARDING
+              : LLMProviderConfiguredSource.ADMIN_PAGE),
           providerName: LLMProviderName.BIFROST,
           values,
           initialValues,
@@ -151,8 +211,8 @@ export default function BifrostModal({
               await refreshLlmProviderCaches(mutate);
               toast.success(
                 existingLlmProvider
-                  ? "Provider updated successfully!"
-                  : "Provider enabled successfully!"
+                  ? t("toasts.providerUpdated")
+                  : t("toasts.providerEnabled")
               );
             }
           },

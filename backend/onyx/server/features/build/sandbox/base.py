@@ -14,46 +14,54 @@ Architecture Note (User-Shared Sandbox Model):
 - terminate() destroys the entire sandbox (all sessions)
 """
 
+import json
 import time
-from abc import ABC
-from abc import abstractmethod
-from collections.abc import Callable
-from collections.abc import Generator
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from pathlib import PurePosixPath
 from uuid import UUID
 
-from onyx.server.features.build.sandbox.event_schema import AgentMessageChunk
-from onyx.server.features.build.sandbox.event_schema import AgentPlanUpdate
-from onyx.server.features.build.sandbox.event_schema import AgentThoughtChunk
-from onyx.server.features.build.sandbox.event_schema import CurrentModeUpdate
-from onyx.server.features.build.sandbox.event_schema import Error
-from onyx.server.features.build.sandbox.event_schema import PromptResponse
-from onyx.server.features.build.sandbox.event_schema import ToolCallProgress
-from onyx.server.features.build.sandbox.event_schema import ToolCallStart
-from onyx.server.features.build.sandbox.models import FatalWriteError
-from onyx.server.features.build.sandbox.models import FileSet
-from onyx.server.features.build.sandbox.models import FilesystemEntry
-from onyx.server.features.build.sandbox.models import LLMProviderConfig
-from onyx.server.features.build.sandbox.models import PushFailure
-from onyx.server.features.build.sandbox.models import PushResult
-from onyx.server.features.build.sandbox.models import RetriableWriteError
-from onyx.server.features.build.sandbox.models import SandboxInfo
-from onyx.server.features.build.sandbox.models import SnapshotResult
+from onyx.server.features.build.configs import TURN_BUDGET_FILE_NAME
+from onyx.server.features.build.sandbox.event_schema import (
+    AgentMessageChunk,
+    AgentPlanUpdate,
+    AgentThoughtChunk,
+    CurrentModeUpdate,
+    Error,
+    PromptResponse,
+    ToolCallProgress,
+    ToolCallStart,
+)
+from onyx.server.features.build.sandbox.image.sandbox_daemon.models import (
+    FilesystemEntry,
+    OutputsManifestResponse,
+)
+from onyx.server.features.build.sandbox.models import (
+    CraftLLMProviderConfig,
+    CraftMCPServerConfig,
+    FatalWriteError,
+    FileSet,
+    PromptAttachment,
+    PushFailure,
+    PushResult,
+    RetriableWriteError,
+    SandboxInfo,
+    SandboxResource,
+    SnapshotResult,
+)
 from onyx.server.features.build.sandbox.serve_transport import _ServeMixin
 from onyx.server.features.build.sandbox.sse import SSEKeepalive
+from onyx.server.features.build.timeouts import (
+    BULK_TRANSFER_TIMEOUT_SECONDS,
+    TURN_FINAL_NOTICE_MARGIN_SECONDS,
+)
+from onyx.skills.built_in import BUILTIN_SKILLS_PATH
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
 
-
-# In-sandbox paths shared by every backend implementation. Kept in sync with
-# the SESSIONS_ROOT constants the individual managers define (those exist
-# separately because the K8s manager emits exec scripts and the Docker
-# manager mounts via the named volume — both happen to land at the same
-# in-container path). The daemon's sandbox_daemon/snapshot.py also has its
-# own copy because it can't import from this package at runtime.
-BUN_CACHE_DIR = "/workspace/sessions/.bun-cache"
-BUN_IMAGE_CACHE_DIR = "/home/sandbox/.bun/install/cache"
 
 # Internal sandbox-event protocol — the type contract between the agent
 # harness and everything downstream (session manager, SSE encoder,
@@ -69,6 +77,81 @@ SandboxEvent = (
     | Error
     | SSEKeepalive
 )
+
+
+_DOCUMENT_PREVIEW_FILES: FileSet = {
+    "preview.py": (BUILTIN_SKILLS_PATH / "pptx/scripts/preview.py").read_bytes(),
+    "office/soffice.py": (
+        BUILTIN_SKILLS_PATH / "pptx/scripts/office/soffice.py"
+    ).read_bytes(),
+}
+_DOCUMENT_PREVIEW_VERSION: str = sha256(
+    b"".join(
+        name.encode() + b"\0" + sha256(content).digest()
+        for name, content in sorted(_DOCUMENT_PREVIEW_FILES.items())
+    )
+).hexdigest()
+_DOCUMENT_PREVIEW_MOUNT: str = (
+    f"/workspace/managed/document-preview/{_DOCUMENT_PREVIEW_VERSION}"
+)
+
+
+def document_preview_command(
+    document_path: str,
+    cache_dir: str,
+    session_root: str,
+    *,
+    script_path: str = f"{_DOCUMENT_PREVIEW_MOUNT}/preview.py",
+    first_page_only: bool = False,
+) -> list[str]:
+    """Run the packaged converter without replacing the agent's managed skills."""
+    return [
+        "python",
+        script_path,
+        document_path,
+        cache_dir,
+        *(["--first-page"] if first_page_only else []),
+        "--session-root",
+        session_root,
+    ]
+
+
+def parse_document_preview_response(
+    output: str, session_root: str
+) -> tuple[list[str], bool]:
+    """Validate the converter protocol and return session-relative page paths."""
+    lines: list[str] = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        raise ValueError("Empty response from document conversion")
+    errors: dict[str, str] = {
+        "ERROR_NOT_FOUND": "Document not found",
+        "ERROR_ACCESS_DENIED": "Access denied: source escapes session workspace",
+        "ERROR_TOO_LARGE": "Document exceeds thumbnail size limit",
+        "ERROR_TIMEOUT": "Document thumbnail conversion timed out",
+        "ERROR_SOURCE_CHANGED": "Document changed while rendering; retry preview",
+        "ERROR_NO_PDF": "soffice did not produce a PDF file",
+        "ERROR_CONVERSION": "Document conversion failed",
+    }
+    if lines[0] in errors:
+        raise ValueError(errors[lines[0]])
+    if lines[0] not in {"CACHED", "GENERATED"}:
+        raise ValueError("Invalid document conversion status")
+    if len(lines) == 1:
+        raise ValueError("Document conversion produced no pages")
+    root: PurePosixPath = PurePosixPath(session_root)
+    paths: list[str] = []
+    for value in lines[1:]:
+        path: PurePosixPath = PurePosixPath(value)
+        if ".." in path.parts or not path.is_relative_to(root):
+            raise ValueError("Access denied: preview escapes session workspace")
+        if (
+            not path.name.startswith("slide-")
+            or path.suffix != ".jpg"
+            or not path.stem[6:].isdigit()
+        ):
+            raise ValueError("Invalid document preview page path")
+        paths.append(str(path.relative_to(root)))
+    return paths, lines[0] == "CACHED"
 
 
 class SandboxManager(_ServeMixin, ABC):
@@ -88,10 +171,13 @@ class SandboxManager(_ServeMixin, ABC):
         └── sessions/
             ├── $session_id_1/         # Per-session workspace
             │   ├── outputs/           # Agent output for this session
-            │   │   └── web/           # Next.js app
+            │   │   └── web/           # Next.js app (scaffolded lazily by
+            │   │                      # start-webapp.sh, not at setup)
             │   ├── venv/              # Python virtual environment
             │   ├── .opencode/skills   # Symlink → managed/skills
             │   ├── AGENTS.md          # Agent instructions
+            │   ├── start-webapp.sh    # Bootstrap script, chmod 444 (present
+            │   │                      # when session has a port)
             │   └── attachments/
             └── $session_id_2/
                 └── ...
@@ -108,23 +194,90 @@ class SandboxManager(_ServeMixin, ABC):
 
     supports_opencode_history_persistence: bool = False
 
+    def iter_resources(
+        self, tenant_id: str, deadline: float, sandbox_id: UUID | None = None
+    ) -> Iterator[SandboxResource]:
+        """Inventory only this deployment's resources, including partial provisions."""
+        raise NotImplementedError
+
+    def delete_resource(self, resource: SandboxResource, deadline: float) -> None:
+        """Delete the observed instance after ownership checks. Raise on incomplete deletion."""
+        raise NotImplementedError
+
+    def workspace_storage_exists(self, sandbox_id: UUID, tenant_id: str) -> bool:
+        """Return False only after confirming that workspace storage is absent."""
+        raise NotImplementedError
+
+    def runtime_exists(self, sandbox_id: UUID, tenant_id: str) -> bool:
+        """Confirm runtime presence independently of surviving workspace storage."""
+        raise NotImplementedError
+
+    def workspace_storage_identity(
+        self, sandbox_id: UUID, tenant_id: str
+    ) -> str | None:
+        """Identify the owned workspace instance, or confirm its absence."""
+        raise NotImplementedError
+
+    def terminate_observed_resources(
+        self,
+        sandbox_id: UUID,
+        resources: list[SandboxResource],
+        deadline: float,
+    ) -> None:
+        self._close_all_sandbox_buses(sandbox_id)
+        errors: list[Exception] = []
+        for resource in resources:
+            try:
+                if resource.sandbox_id != sandbox_id:
+                    raise ValueError("Cleanup resource belongs to another sandbox")
+                self.delete_resource(resource, deadline)
+            except Exception as e:
+                errors.append(e)
+        if errors:
+            raise RuntimeError(
+                f"Sandbox {sandbox_id} cleanup incomplete: {errors}"
+            ) from errors[0]
+
+    def _ensure_document_preview_bundle(
+        self, sandbox_id: UUID, run_command: Callable[[list[str]], str]
+    ) -> None:
+        """Deploy a complete converter bundle without touching managed skills."""
+        probe: list[str] = [
+            "sh",
+            "-c",
+            'if test -r "$1/preview.py" && test -r "$1/office/soffice.py"; '
+            "then printf READY; else printf MISSING; fi",
+            "sh",
+            _DOCUMENT_PREVIEW_MOUNT,
+        ]
+        if run_command(probe).strip() == "READY":
+            return
+        result = self.push_to_sandbox(
+            sandbox_id=sandbox_id,
+            mount_path=_DOCUMENT_PREVIEW_MOUNT,
+            files=_DOCUMENT_PREVIEW_FILES,
+        )
+        if result.succeeded != result.targets:
+            raise RuntimeError("Document preview bundle deployment failed")
+        if run_command(probe).strip() != "READY":
+            raise RuntimeError("Document preview bundle deployment is incomplete")
+
     @abstractmethod
     def provision(
         self,
         sandbox_id: UUID,
         user_id: UUID,
         tenant_id: str,
-        llm_config: LLMProviderConfig,
-        onyx_pat: str | None = None,
-        *,
-        all_llm_configs: list[LLMProviderConfig] | None = None,
+        onyx_pat: str | None,
+        provisioning_attempt_number: int,
     ) -> SandboxInfo:
-        """Provision a new sandbox for a user.
+        """Provision a new sandbox for a user. Returns only once the sandbox
+        is RUNNING; every failure raises.
 
-        ``all_llm_configs``: the full set of LLM providers the user has
-        configured. K8s pre-loads each into opencode-serve's startup config
-        so per-prompt model overrides can cross providers without restarting
-        the pod. Defaults to ``[llm_config]`` (single-provider, back-compat).
+        Craft MCP servers and the gateway provider catalog are NOT registered
+        here — they live in the per-session ``opencode.json`` (see
+        ``setup_session_workspace`` / ``regenerate_session_config``) so a model
+        change or MCP-set change hot-reloads without a pod re-provision.
 
         Creates the sandbox container/directory with:
         - sessions/ directory for per-session workspaces
@@ -136,8 +289,10 @@ class SandboxManager(_ServeMixin, ABC):
             sandbox_id: Unique identifier for the sandbox
             user_id: User identifier who owns this sandbox
             tenant_id: Tenant identifier for multi-tenant isolation
-            llm_config: LLM provider configuration (for default config)
             onyx_pat: Raw PAT token to inject as ONYX_PAT env var in the sandbox
+            provisioning_attempt_number: This attempt's number; stamped onto
+                backend resources for cleanup ownership checks. Database writes
+                also require the same current attempt number.
 
         Returns:
             SandboxInfo with the provisioned sandbox details
@@ -163,11 +318,11 @@ class SandboxManager(_ServeMixin, ABC):
         self,
         sandbox_id: UUID,
         session_id: UUID,
-        llm_config: LLMProviderConfig,
+        llm_config: CraftLLMProviderConfig,
         nextjs_port: int | None,
-        skills_section: str,
         connectable_apps_section: str,
         user_name: str | None = None,
+        mcp_servers: Sequence[CraftMCPServerConfig] = (),
     ) -> None:
         """Set up a session workspace within an existing sandbox.
 
@@ -178,12 +333,19 @@ class SandboxManager(_ServeMixin, ABC):
         - sessions/$session_id/AGENTS.md
         - sessions/$session_id/attachments/
 
+        Does NOT scaffold ``outputs/web`` or install/start the dev server.
+        When ``nextjs_port`` is given, writes an executable
+        ``sessions/$session_id/start-webapp.sh`` bootstrap script (see
+        :func:`nextjs_dev.build_webapp_bootstrap_script`) that the agent runs
+        later, purely locally, to lazily scaffold and start the webapp; no
+        server-side trigger is involved. Skipped entirely when
+        ``nextjs_port`` is None (headless callers).
+
         Args:
             sandbox_id: The sandbox ID (must be provisioned)
             session_id: The session ID for this workspace
             llm_config: LLM provider configuration (passed to AGENTS.md rendering)
             nextjs_port: Port for the Next.js dev server, or None for headless.
-            skills_section: Pre-rendered ``{{AVAILABLE_SKILLS_SECTION}}`` for AGENTS.md.
             connectable_apps_section: Pre-rendered ``{{CONNECTABLE_APPS_LIST}}`` (may be empty).
             user_name: User's name for personalization in AGENTS.md
 
@@ -205,7 +367,27 @@ class SandboxManager(_ServeMixin, ABC):
         Implementations MUST call ``self._close_session_buses(sandbox_id,
         session_id)`` — otherwise the per-session ``PodEventBus`` (reader
         thread + httpx connection) leaks until api_server restarts.
+
+        Raises when cleanup fails while the sandbox is reachable. A missing
+        sandbox is already clean and should be treated as success.
         """
+        ...
+
+    @abstractmethod
+    def regenerate_session_config(
+        self,
+        *,
+        sandbox_id: UUID,
+        session_id: UUID,
+        agent_provider: str | None,
+        agent_model: str | None,
+        nextjs_port: int | None,
+        connectable_apps_section: str,
+        user_name: str | None = None,
+        llm_config: CraftLLMProviderConfig | None = None,
+        mcp_servers: Sequence[CraftMCPServerConfig] = (),
+    ) -> None:
+        """Rewrite generated session configuration without replacing outputs."""
         ...
 
     @abstractmethod
@@ -246,14 +428,19 @@ class SandboxManager(_ServeMixin, ABC):
         session_id: UUID,
         snapshot_storage_path: str,
         nextjs_port: int | None,
-        llm_config: LLMProviderConfig,
-        skills_section: str,
+        llm_config: CraftLLMProviderConfig,
         connectable_apps_section: str,
+        mcp_servers: Sequence[CraftMCPServerConfig] = (),
     ) -> None:
         """Restore a session workspace from a snapshot.
 
         For Kubernetes: Downloads and extracts the snapshot, regenerates config files.
         For Local: No-op since workspaces persist on disk (no snapshots).
+
+        When ``nextjs_port`` is given, always (re)writes ``start-webapp.sh``
+        with the new port (ports change across sleep/wake) and auto-starts
+        the dev server in the background, but only if the restored snapshot
+        actually contains a webapp (``outputs/web/package.json``).
 
         Args:
             sandbox_id: The sandbox ID
@@ -272,7 +459,7 @@ class SandboxManager(_ServeMixin, ABC):
         self,
         sandbox_id: UUID,
         tenant_id: str,
-        timeout_seconds: float = 300.0,
+        timeout_seconds: float = BULK_TRANSFER_TIMEOUT_SECONDS,
     ) -> bool:
         """Snapshot sandbox-global opencode history if this backend supports it.
 
@@ -319,18 +506,21 @@ class SandboxManager(_ServeMixin, ABC):
             sandbox_id: The sandbox ID
 
         Returns:
-            List of session UUIDs found under sessions/. Returns an empty list
-            if the sandbox is not running, has no sessions, or the backend does
-            not support cleanup (e.g. local).
+            List of session UUIDs found under sessions/. An empty list means
+            discovery completed and found no session workspaces.
+
+        Raises:
+            RuntimeError: The runtime is missing or workspace discovery failed.
         """
         ...
 
     @abstractmethod
-    def health_check(self, sandbox_id: UUID, timeout: float = 60.0) -> bool:
+    def health_check(self, sandbox_id: UUID, timeout: float) -> bool:
         """Check if the sandbox is healthy.
 
         Args:
             sandbox_id: The sandbox ID to check
+            timeout: Probe timeout, chosen by the caller for its path.
 
         Returns:
             True if sandbox is healthy, False otherwise
@@ -343,11 +533,14 @@ class SandboxManager(_ServeMixin, ABC):
         session_id: UUID,
         message: str,
         *,
+        attachments: list[PromptAttachment] | None = None,
         opencode_session_id: str | None = None,
         agent_provider: str | None = None,
         agent_model: str | None = None,
         on_opencode_session_resolved: Callable[[str], None] | None = None,
         should_interrupt: Callable[[], bool] | None = None,
+        should_abort_on_teardown: Callable[[], bool] | None = None,
+        turn_timeout_seconds: float | None = None,
     ) -> Generator[SandboxEvent, None, None]:
         """Stream typed sandbox events for one user message via
         opencode-serve.
@@ -367,8 +560,11 @@ class SandboxManager(_ServeMixin, ABC):
             opencode_session_id,
             agent_provider,
             agent_model,
+            attachments=attachments,
             on_opencode_session_resolved=on_opencode_session_resolved,
             should_interrupt=should_interrupt,
+            should_abort_on_teardown=should_abort_on_teardown,
+            turn_timeout_seconds=turn_timeout_seconds,
         )
 
     def send_subagent_message(
@@ -413,6 +609,21 @@ class SandboxManager(_ServeMixin, ABC):
 
         Raises:
             ValueError: If path traversal attempted or path is not a directory
+        """
+        ...
+
+    @abstractmethod
+    def get_outputs_manifest(
+        self, sandbox_id: UUID, session_id: UUID, *, include_web: bool = False
+    ) -> OutputsManifestResponse:
+        """Describe the session's outputs tree in one call.
+
+        Return visible regular files with size and modification time.
+        Exclude hidden entries, symlinks and special files. Include app source
+        files only when include_web is true; runtime build directories stay hidden.
+        Missing workspaces and bounded or unreadable scans are incomplete.
+        An existing workspace without outputs is complete and empty.
+        Raises RuntimeError-family errors when the backend cannot answer.
         """
         ...
 
@@ -503,6 +714,59 @@ class SandboxManager(_ServeMixin, ABC):
             ValueError: If path is invalid
         """
         ...
+
+    def stamp_turn_deadline(
+        self,
+        sandbox_id: UUID,
+        session_id: UUID,
+        *,
+        soft_budget_seconds: int,
+        hard_cap_seconds: int,
+    ) -> None:
+        """Write the per-turn deadline stamp turn-budget.ts reads. Best-effort;
+        written at turn start, never restamped by continuations. ``stale_after``
+        self-invalidates the stamp past the hard cap so a failed next-turn
+        write leaves the plugin inert instead of nagging a fresh turn."""
+        now_ms = int(time.time() * 1000)
+        soft_ms = now_ms + soft_budget_seconds * 1000
+        hard_ms = now_ms + hard_cap_seconds * 1000
+        try:
+            self.write_sandbox_file(
+                sandbox_id,
+                f"sessions/{session_id}/{TURN_BUDGET_FILE_NAME}",
+                json.dumps(
+                    {
+                        "soft_deadline_epoch_ms": soft_ms,
+                        "final_deadline_epoch_ms": max(
+                            soft_ms, hard_ms - TURN_FINAL_NOTICE_MARGIN_SECONDS * 1000
+                        ),
+                        "stale_after_epoch_ms": hard_ms,
+                    }
+                ),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to stamp turn deadline for session %s",
+                session_id,
+                exc_info=True,
+            )
+
+    def clear_turn_deadline(self, sandbox_id: UUID, session_id: UUID) -> None:
+        """Invalidate the stamp at normal turn end so a failed next-turn
+        restamp can't inherit it. Call only while holding the prompt slot — a
+        successor's fresh stamp must not be clobbered. Best-effort."""
+        try:
+            self.write_sandbox_file(
+                sandbox_id,
+                f"sessions/{session_id}/{TURN_BUDGET_FILE_NAME}",
+                "{}",
+            )
+        except Exception:
+            logger.warning(
+                "Failed to clear turn deadline for session %s",
+                session_id,
+                exc_info=True,
+            )
 
     @abstractmethod
     def get_upload_stats(
@@ -660,22 +924,24 @@ class SandboxManager(_ServeMixin, ABC):
         ...
 
     @abstractmethod
-    def generate_pptx_preview(
+    def generate_document_preview(
         self,
         sandbox_id: UUID,
         session_id: UUID,
-        pptx_path: str,
+        document_path: str,
         cache_dir: str,
+        *,
+        first_page_only: bool = False,
     ) -> tuple[list[str], bool]:
-        """Convert PPTX to slide JPEG images for preview, with caching.
+        """Convert a PDF or PowerPoint file to page JPEG images for preview, with caching.
 
-        Checks if cache_dir already has slides. If the PPTX is newer than the
-        cached images (or no cache exists), runs soffice -> pdftoppm pipeline.
+        Reuses pages matching the source revision. Otherwise, converts PowerPoint
+        to PDF and rasterizes the PDF with pdftoppm.
 
         Args:
             sandbox_id: The sandbox ID
             session_id: The session ID
-            pptx_path: Relative path to the PPTX file within the session workspace
+            document_path: Relative path to a PDF or PowerPoint file within the session workspace
             cache_dir: Relative path for the cache directory
                        (e.g., "outputs/.pptx-preview/abc123")
 
@@ -683,6 +949,7 @@ class SandboxManager(_ServeMixin, ABC):
             Tuple of (slide_paths, cached) where slide_paths is a list of
             relative paths to slide JPEG images (within session workspace)
             and cached indicates whether the result was served from cache.
+            first_page_only limits rendering to a 640-pixel first-page thumbnail.
 
         Raises:
             ValueError: If file not found or conversion fails

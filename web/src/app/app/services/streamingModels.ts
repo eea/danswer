@@ -1,4 +1,4 @@
-import { OnyxDocument } from "@/lib/search/interfaces";
+import { OnyxDocument } from "@/lib/search/types";
 
 // Base interface for all streaming objects
 interface BaseObj {
@@ -12,7 +12,6 @@ export enum PacketType {
 
   STOP = "stop",
   SECTION_END = "section_end",
-  TOP_LEVEL_BRANCHING = "top_level_branching",
   ERROR = "error",
 
   // Specific tool packets
@@ -30,6 +29,7 @@ export enum PacketType {
 
   // Tool call argument delta (streams tool args before tool executes)
   TOOL_CALL_ARGUMENT_DELTA = "tool_call_argument_delta",
+  TOOL_CALL_DEBUG = "tool_call_debug",
 
   // Custom tool packets
   CUSTOM_TOOL_START = "custom_tool_start",
@@ -74,8 +74,14 @@ export enum PacketType {
 }
 
 export const CODE_INTERPRETER_TOOL_TYPES = {
+  // Legacy LLM-facing name; still present in sessions persisted before the
+  // rename (OpenAI reserves the function name "python" and rejects it).
   PYTHON: "python",
+  RUN_PYTHON: "run_python",
 } as const;
+
+export const isCodeInterpreterToolType = (toolType: string): boolean =>
+  (Object.values(CODE_INTERPRETER_TOOL_TYPES) as string[]).includes(toolType);
 
 // Basic Message Packets
 export interface MessageStart extends BaseObj {
@@ -100,6 +106,8 @@ export interface MessageEnd extends BaseObj {
 export enum StopReason {
   FINISHED = "finished",
   USER_CANCELLED = "user_cancelled",
+  /** The turn reached its execution deadline. */
+  TIMED_OUT = "timed_out",
 }
 
 export interface Stop extends BaseObj {
@@ -109,11 +117,6 @@ export interface Stop extends BaseObj {
 
 export interface SectionEnd extends BaseObj {
   type: "section_end";
-}
-
-export interface TopLevelBranching extends BaseObj {
-  type: "top_level_branching";
-  num_parallel_branches: number;
 }
 
 export interface PacketError extends BaseObj {
@@ -136,6 +139,9 @@ export interface SearchToolFilterDelta extends BaseObj {
   type: "search_tool_filter_delta";
   // Connector/source values this search is scoped to (empty == all)
   sources: string[];
+  // Applied time window as ISO datetime strings; either bound may be open-ended
+  time_filter_start?: string | null;
+  time_filter_end?: string | null;
 }
 
 export interface SearchToolDocumentsDelta extends BaseObj {
@@ -145,7 +151,7 @@ export interface SearchToolDocumentsDelta extends BaseObj {
 
 export type ImageShape = "square" | "landscape" | "portrait";
 
-interface GeneratedImage {
+export interface GeneratedImage {
   file_id: string;
   url: string;
   revised_prompt: string;
@@ -197,7 +203,8 @@ export interface FetchToolDocuments extends BaseObj {
 // Custom Tool Packets
 export interface CustomToolErrorInfo {
   is_auth_error: boolean;
-  status_code: number;
+  is_unreachable: boolean;
+  status_code: number | null;
   message: string;
 }
 
@@ -359,8 +366,6 @@ export type ChatHeartbeatObj = ChatHeartbeat;
 
 export type SectionEndObj = SectionEnd;
 
-export type TopLevelBranchingObj = TopLevelBranching;
-
 export type PacketErrorObj = PacketError;
 
 // Specific tool objects
@@ -448,15 +453,22 @@ export type CodingAgentObj =
   | SectionEnd
   | PacketError;
 
+export interface ToolCallDebug extends BaseObj {
+  type: "tool_call_debug";
+  tool_call_id: string;
+  tool_name: string;
+  tool_args: Record<string, unknown>;
+}
+
 // Union type for all possible streaming objects
 export type ObjTypes =
+  | ToolCallDebug
   | ChatObj
   | NewToolObj
   | ReasoningObj
   | StopObj
   | ChatHeartbeatObj
   | SectionEndObj
-  | TopLevelBranchingObj
   | CitationObj
   | DeepResearchPlanObj
   | ResearchAgentObj
@@ -538,11 +550,6 @@ export interface SectionEndPacket {
   obj: SectionEndObj;
 }
 
-export interface TopLevelBranchingPacket {
-  placement: Placement;
-  obj: TopLevelBranchingObj;
-}
-
 export interface DeepResearchPlanPacket {
   placement: Placement;
   obj: DeepResearchPlanObj;
@@ -556,4 +563,11 @@ export interface ResearchAgentPacket {
 export interface CodingAgentPacket {
   placement: Placement;
   obj: CodingAgentObj;
+}
+
+/** Transport cursor for the complete packet prefix preceding this record. */
+export interface StreamCursor {
+  stream_id: number;
+  next_cursor: number;
+  replay_complete: boolean;
 }

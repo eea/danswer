@@ -9,17 +9,16 @@ gaps via the cumulative ``part.text`` field on ``message.part.updated``.
 from __future__ import annotations
 
 import json
+import socket
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
-from dataclasses import field
-from queue import Empty
-from queue import Full
-from queue import Queue
+from dataclasses import dataclass, field
+from queue import Empty, Full, Queue
 from typing import Any
 
 import httpx
 
+from onyx.server.features.build.timeouts import CONNECT_TIMEOUT_SECONDS
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
@@ -55,7 +54,7 @@ class PodEventBus:
         auth: httpx.Auth | None,
         *,
         directory: str | None = None,
-        connect_timeout: float = 10.0,
+        connect_timeout: float = CONNECT_TIMEOUT_SECONDS,
         event_read_timeout: float | None = None,
         reload_auth: Callable[[], httpx.Auth | None] | None = None,
     ) -> None:
@@ -86,6 +85,7 @@ class PodEventBus:
         self._child_to_parent: dict[str, str] = {}
 
         self._reader_thread: threading.Thread | None = None
+        self._active_response: httpx.Response | None = None
         self.stream_ready = threading.Event()
 
     @property
@@ -136,6 +136,7 @@ class PodEventBus:
         """Stop the reader and signal subscribers. Idempotent."""
         self._stop.set()
         self._signal_subscribers_closed()
+        self._interrupt_active_stream()
         # Don't self-join if called from the reader thread (give-up path).
         if (
             self._reader_thread is not None
@@ -147,6 +148,25 @@ class PodEventBus:
                 logger.warning(
                     "PodEventBus reader thread did not exit within 5s on close"
                 )
+
+    def _interrupt_active_stream(self) -> None:
+        """Shut down the /event socket so a reader blocked on an idle stream
+        wakes now instead of at the next frame or read timeout. Closing the
+        response from another thread does not wake the blocked read."""
+        with self._lock:
+            response = self._active_response
+        if response is None:
+            return
+        network_stream = response.extensions.get("network_stream")
+        if network_stream is None:
+            return
+        sock = network_stream.get_extra_info("socket")
+        if not isinstance(sock, socket.socket):
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def _signal_subscribers_closed(self) -> None:
         with self._lock:
@@ -182,6 +202,7 @@ class PodEventBus:
         consecutive_failures = 0
         while not self._stop.is_set():
             had_successful_read = False
+            healed_401 = False
             try:
                 self._read_one_stream()
                 had_successful_read = self.stream_ready.is_set()
@@ -191,11 +212,23 @@ class PodEventBus:
                         backoff,
                     )
             except Exception as e:
-                logger.warning(
-                    "opencode /event stream error: %s; reconnecting in %.1fs",
-                    e,
-                    backoff,
+                if self._stop.is_set():
+                    return
+                # Cached password was stale (pod re-provisioned with a new
+                # Secret) — re-attach immediately with the rotated credential.
+                # Still counts against the failure budget so a Secret source
+                # that keeps rotating to wrong credentials can't spin forever.
+                healed_401 = (
+                    isinstance(e, httpx.HTTPStatusError)
+                    and e.response.status_code == 401
+                    and self._refresh_auth_on_401()
                 )
+                if not healed_401:
+                    logger.warning(
+                        "opencode /event stream error: %s; reconnecting in %.1fs",
+                        e,
+                        backoff,
+                    )
             finally:
                 self.stream_ready.clear()
 
@@ -215,6 +248,8 @@ class PodEventBus:
                     self._signal_subscribers_closed()
                     return
 
+            if healed_401:
+                continue
             if self._stop.wait(backoff):
                 return
             backoff = min(backoff * 2.0, self._RECONNECT_BACKOFF_MAX)
@@ -236,44 +271,55 @@ class PodEventBus:
             params=params,
             timeout=timeout,
         ) as response:
-            if response.status_code == 401:
-                self._refresh_auth_on_401()
-            response.raise_for_status()
-            self.stream_ready.set()
-            logger.info(
-                "PodEventBus connected to %s/event?directory=%s (status=%s)",
-                self._base_url,
-                self._directory,
-                response.status_code,
-            )
-            buf = ""
-            for chunk in response.iter_text():
-                if self._stop.is_set():
-                    return
-                buf += chunk
-                while "\n\n" in buf:
-                    block, buf = buf.split("\n\n", 1)
-                    evt = _parse_sse_block(block)
-                    if evt is None:
-                        continue
-                    self._dispatch(evt)
+            with self._lock:
+                self._active_response = response
+            try:
+                self._consume_stream(response)
+            finally:
+                with self._lock:
+                    self._active_response = None
 
-    def _refresh_auth_on_401(self) -> None:
-        """Reload auth so the next reconnect uses the rotated password. No-op
-        when the credential is unchanged (genuine auth failure) to avoid a
-        misleading log on every reconnect. Best-effort: failed reload keeps
-        the current auth."""
-        if self._reload_auth is None:
+    def _consume_stream(self, response: httpx.Response) -> None:
+        # Checked after publishing the response so a concurrent close()
+        # either sees it and shuts it down, or is seen here.
+        if self._stop.is_set():
             return
+        response.raise_for_status()
+        self.stream_ready.set()
+        logger.info(
+            "PodEventBus connected to %s/event?directory=%s (status=%s)",
+            self._base_url,
+            self._directory,
+            response.status_code,
+        )
+        buf = ""
+        for chunk in response.iter_text():
+            if self._stop.is_set():
+                return
+            buf += chunk
+            while "\n\n" in buf:
+                block, buf = buf.split("\n\n", 1)
+                evt = _parse_sse_block(block)
+                if evt is None:
+                    continue
+                self._dispatch(evt)
+
+    def _refresh_auth_on_401(self) -> bool:
+        """Reload auth after a 401; True if the credential actually rotated.
+        Unchanged credential (genuine auth failure) or a failed reload keeps
+        the current auth and returns False."""
+        if self._reload_auth is None:
+            return False
         try:
             new_auth = self._reload_auth()
         except Exception as e:
             logger.warning("PodEventBus reload_auth failed after 401: %s", e)
-            return
+            return False
         if _auth_token(new_auth) == _auth_token(self._auth):
-            return
+            return False
         self._auth = new_auth
         logger.info("PodEventBus reloaded auth after 401 on %s/event", self._base_url)
+        return True
 
     def _dispatch(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")

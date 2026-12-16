@@ -4,22 +4,14 @@ import sys
 from collections.abc import Sequence
 from datetime import datetime
 from enum import Enum
-from typing import Any
-from typing import cast
-from typing import Literal
+from typing import Any, Literal, cast
 
-from pydantic import BaseModel
-from pydantic import Field
-from pydantic import field_validator
-from pydantic import model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from onyx.access.models import ExternalAccess
-from onyx.configs.constants import DocumentSource
-from onyx.configs.constants import INDEX_SEPARATOR
-from onyx.configs.constants import RETURN_SEPARATOR
-from onyx.db.enums import HierarchyNodeType
-from onyx.db.enums import IndexModelStatus
-from onyx.utils.text_processing import make_url_compatible
+from onyx.configs.constants import INDEX_SEPARATOR, RETURN_SEPARATOR, DocumentSource
+from onyx.db.enums import HierarchyNodeType, IndexModelStatus
+from onyx.utils.text_processing import make_url_compatible, shorten
 
 
 class InputType(str, Enum):
@@ -222,6 +214,8 @@ class DocumentBase(BaseModel):
 
     # UTC time
     doc_updated_at: datetime | None = None
+    # UTC source creation time.
+    doc_created_at: datetime | None = None
     chunk_count: int | None = None
 
     # Owner, creator, etc.
@@ -251,6 +245,11 @@ class DocumentBase(BaseModel):
     parent_hierarchy_node_id: int | None = None
 
     file_id: str | None = None
+
+    # The file's type and size as the source reports them, for the admin breakdown.
+    source_mime_type: str | None = None
+    # Bounded to what the BigInteger column holds.
+    source_size_bytes: int | None = Field(default=None, ge=0, le=2**63 - 1)
 
     def get_title_for_document_index(
         self,
@@ -420,11 +419,14 @@ class Document(DocumentBase):
             semantic_identifier=base.semantic_identifier,
             metadata=base.metadata,
             doc_updated_at=base.doc_updated_at,
+            doc_created_at=base.doc_created_at,
             primary_owners=base.primary_owners,
             secondary_owners=base.secondary_owners,
             title=base.title,
             from_ingestion_api=base.from_ingestion_api,
             file_id=base.file_id,
+            source_mime_type=base.source_mime_type,
+            source_size_bytes=base.source_size_bytes,
         )
 
     def __sizeof__(self) -> int:
@@ -463,6 +465,8 @@ class SlimDocument(BaseModel):
     id: str
     external_access: ExternalAccess | None = None
     parent_hierarchy_raw_node_id: str | None = None
+    # UTC source creation time.
+    doc_created_at: datetime | None = None
 
 
 class HierarchyNode(BaseModel):
@@ -592,3 +596,30 @@ class DocIndexingContext(BaseModel):
     total_failures: int
     net_doc_change: int
     total_chunks: int
+
+
+# A check row's summary is this many characters or fewer.
+MAX_ROW_SUMMARY_LENGTH: int = 40
+
+
+class CheckRowText(BaseModel):
+    """The text a capability check's row shows, as on ``ValidationError``: a
+    ``summary`` line and up to three lines of ``description``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    summary: str
+    description: str
+
+
+def counted(count: int | str, noun: str, plural: str) -> str:
+    """``count`` with its noun: "1 repository", "3 repositories", "100+
+    repositories"."""
+    return f"{count} {noun if str(count) == '1' else plural}"
+
+
+def fit_summary(prefix: str, name: str, suffix: str = "") -> str:
+    """``prefix``, ``name`` and ``suffix``, with the name cut to fit a row's
+    summary."""
+    room: int = MAX_ROW_SUMMARY_LENGTH - len(prefix) - len(suffix)
+    return f"{prefix}{shorten(name, room)}{suffix}"

@@ -3,27 +3,16 @@
 import { errorHandlingFetcher, RedirectError } from "@/lib/fetcher";
 import useSWR from "swr";
 import { useCallback, useEffect, useState, useRef } from "react";
-import Modal from "@/refresh-components/Modal";
 import { getSecondsUntilExpiration } from "@opal/time";
 import { User } from "@/lib/types";
-import { refreshToken } from "@/lib/user";
+import { logout, refreshToken } from "@/lib/users/svc";
 import { NEXT_PUBLIC_CUSTOM_REFRESH_URL } from "@/lib/constants";
-import Button from "@/refresh-components/buttons/Button";
-import { logout } from "@/lib/user";
+import { Button } from "@opal/components";
 import { usePathname, useRouter } from "next/navigation";
 
 function getUserSecondsUntilExpiration(u: User | null): number | null {
-  if (!u) return null;
-  const expiries: Date[] = [];
-  if (u.current_token_created_at && u.current_token_expiry_length !== undefined) {
-    const createdAt = new Date(u.current_token_created_at);
-    expiries.push(new Date(createdAt.getTime() + u.current_token_expiry_length * 1000));
-  }
-  if (u.oidc_expiry) {
-    expiries.push(new Date(u.oidc_expiry));
-  }
-  if (expiries.length === 0) return null;
-  return Math.min(...expiries.map(getSecondsUntilExpiration));
+  if (!u || !u.token_expires_at) return null;
+  return getSecondsUntilExpiration(new Date(u.token_expires_at));
 }
 
 export const HealthCheckBanner = () => {
@@ -198,19 +187,19 @@ export const HealthCheckBanner = () => {
   // Logged out modal
   if (showLoggedOutModal) {
     return (
-      <Modal open={showLoggedOutModal}>
-        <Modal.Content width="sm" height="fit">
-          <Modal.Header title="You Have Been Logged Out" />
-          <Modal.Body>
-            <p className="text-sm">
-              Your session has expired. Please log in again to continue.
-            </p>
-          </Modal.Body>
-          <Modal.Footer>
+      <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/50 p-4">
+        <div className="w-full max-w-sm rounded-lg border border-border-02 bg-background-01 p-6 shadow-lg">
+          <h2 className="text-base font-semibold text-text-05">
+            You Have Been Logged Out
+          </h2>
+          <p className="mt-2 text-sm text-text-03">
+            Your session has expired. Please log in again to continue.
+          </p>
+          <div className="mt-4 flex justify-end">
             <Button onClick={handleLogin}>Log In</Button>
-          </Modal.Footer>
-        </Modal.Content>
-      </Modal>
+          </div>
+        </div>
+      </div>
     );
   }
 

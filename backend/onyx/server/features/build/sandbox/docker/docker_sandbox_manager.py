@@ -29,26 +29,26 @@ Sandbox containers run with:
 - no Docker socket mount
 - no S3 / MinIO / Postgres / Redis / FileStore credentials in env
 - a fixed env allowlist (``ONYX_PAT``, ``ONYX_SERVER_URL``,
+  ``ONYX_API_PREFIX``,
   opencode auth/config only)
 - only the dedicated sandbox bridge network — never compose's default
-  network. As a result api_server / postgres / redis / minio /
-  model_server are NOT reachable by service name from inside the sandbox.
+  network. ``onyx-craft-api`` is the supported API endpoint on that bridge;
+  postgres, redis, object-store, and model_server remain unreachable by service name.
 
 Threat model — Docker vs Kubernetes parity gap
 ----------------------------------------------
-The LLM provider ``api_key`` is passed into the container via
-``OPENCODE_CONFIG_CONTENT`` (a plaintext Docker env var visible to ``docker
-inspect``). K8s loads the same config from an RBAC-scoped ``Secret``. Treat host
-access to the Docker daemon as access to the key; see
-``docs/craft/docker-opencode-serve.md`` for the operator-facing note.
+``OPENCODE_CONFIG_CONTENT`` contains only the Onyx gateway placeholder. The
+egress proxy replaces it with the sandbox PAT; provider credentials never enter
+the sandbox container.
 
 Outbound communication is intentionally limited to:
 
 1. Public internet over HTTPS (the bridge has default internet egress; block at
    the host's ``DOCKER-USER`` chain if you need a stricter posture, e.g. for EC2
    IMDS).
-2. The Onyx API via ``ONYX_SERVER_URL`` — which must be the *public* HTTPS URL
-   the agent reaches just like any other onyx-cli client.
+2. The Onyx API via the complete ``ONYX_SERVER_URL`` API base. The Craft
+   overlay uses a private alias on the sandbox bridge by default; deployments
+   may instead provide a public HTTPS API URL.
 
 Most control-plane traffic from api_server → sandbox uses the Docker
 Engine API (``docker exec``). Prompt/event transport uses opencode-serve over
@@ -62,80 +62,122 @@ import binascii
 import io
 import json
 import mimetypes
+import posixpath
 import re
 import secrets
 import shlex
 import tarfile
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterator, Sequence
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 from uuid import UUID
 
 from docker import DockerClient
-from docker.errors import APIError
-from docker.errors import NotFound
+from docker.errors import APIError, NotFound
 from docker.models.containers import Container
+from docker.models.networks import Network
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import Timeout
 
 from onyx.configs.app_configs import DEV_MODE
 from onyx.db.enums import SandboxStatus
 from onyx.file_store.file_store import get_default_file_store
-from onyx.server.features.build.configs import ATTACHMENTS_DIRECTORY
-from onyx.server.features.build.configs import OPENCODE_DISABLED_TOOLS
-from onyx.server.features.build.configs import OPENCODE_SERVE_PORT
-from onyx.server.features.build.configs import OPENCODE_SERVER_PASSWORD
-from onyx.server.features.build.configs import SANDBOX_API_SERVER_URL
-from onyx.server.features.build.configs import SANDBOX_CONTAINER_IMAGE
-from onyx.server.features.build.configs import SANDBOX_DOCKER_CPU_LIMIT
-from onyx.server.features.build.configs import SANDBOX_DOCKER_MEMORY_LIMIT
-from onyx.server.features.build.configs import SANDBOX_DOCKER_NETWORK
-from onyx.server.features.build.configs import SANDBOX_DOCKER_SOCKET
-from onyx.server.features.build.configs import SANDBOX_DOCKER_VOLUME_PREFIX
-from onyx.server.features.build.configs import SANDBOX_PROXY_CA_VOLUME_NAME
-from onyx.server.features.build.configs import SANDBOX_PROXY_HOST
-from onyx.server.features.build.configs import SANDBOX_PROXY_INJECTED_PLACEHOLDER
-from onyx.server.features.build.configs import SANDBOX_PROXY_PORT
-from onyx.server.features.build.sandbox.base import BUN_CACHE_DIR
-from onyx.server.features.build.sandbox.base import BUN_IMAGE_CACHE_DIR
-from onyx.server.features.build.sandbox.base import SandboxManager
+from onyx.server.features.build.configs import (
+    ATTACHMENTS_DIRECTORY,
+    BUN_CACHE_DIR,
+    BUN_IMAGE_CACHE_DIR,
+    ONYX_SERVER_URL,
+    OPENCODE_SERVE_PORT,
+    OPENCODE_SERVER_PASSWORD,
+    SANDBOX_CONTAINER_IMAGE,
+    SANDBOX_DOCKER_CPU_LIMIT,
+    SANDBOX_DOCKER_MEMORY_LIMIT,
+    SANDBOX_DOCKER_NETWORK,
+    SANDBOX_DOCKER_SOCKET,
+    SANDBOX_DOCKER_VOLUME_PREFIX,
+    SANDBOX_PROXY_CA_VOLUME_NAME,
+    SANDBOX_PROXY_HOST,
+    SANDBOX_PROXY_INJECTED_PLACEHOLDER,
+    SANDBOX_PROXY_PORT,
+)
+from onyx.server.features.build.sandbox.base import (
+    SandboxManager,
+    document_preview_command,
+    parse_document_preview_response,
+)
 from onyx.server.features.build.sandbox.docker.dev_mode_serve import (
     opencode_serve_port_bindings,
-)
-from onyx.server.features.build.sandbox.docker.dev_mode_serve import (
     published_opencode_serve_base_url,
 )
-from onyx.server.features.build.sandbox.docker.internal.exec_helpers import ExecError
-from onyx.server.features.build.sandbox.docker.internal.exec_helpers import ExecResult
 from onyx.server.features.build.sandbox.docker.internal.exec_helpers import (
+    ExecError,
+    ExecResult,
     run_in_container,
-)
-from onyx.server.features.build.sandbox.docker.internal.exec_helpers import (
     stream_stdin_to_container,
-)
-from onyx.server.features.build.sandbox.docker.internal.exec_helpers import (
     stream_stdout_from_container,
 )
-from onyx.server.features.build.sandbox.labels import LABEL_K8S_MANAGED_BY
-from onyx.server.features.build.sandbox.labels import LABEL_K8S_MANAGED_BY_ONYX
-from onyx.server.features.build.sandbox.labels import LABEL_SANDBOX_ID
-from onyx.server.features.build.sandbox.labels import LABEL_TENANT_ID
-from onyx.server.features.build.sandbox.models import FileSet
-from onyx.server.features.build.sandbox.models import FilesystemEntry
-from onyx.server.features.build.sandbox.models import LLMProviderConfig
-from onyx.server.features.build.sandbox.models import SandboxInfo
-from onyx.server.features.build.sandbox.models import SnapshotResult
+from onyx.server.features.build.sandbox.image.sandbox_daemon.models import (
+    FilesystemEntry,
+    OutputsManifestResponse,
+)
+from onyx.server.features.build.sandbox.labels import (
+    LABEL_DOCKER_NETWORK,
+    LABEL_K8S_MANAGED_BY,
+    LABEL_K8S_MANAGED_BY_ONYX,
+    LABEL_PROVISIONING_ATTEMPT,
+    LABEL_SANDBOX_ID,
+    LABEL_TENANT_ID,
+)
+from onyx.server.features.build.sandbox.locks import sandbox_provision_lock
+from onyx.server.features.build.sandbox.models import (
+    CraftLLMProviderConfig,
+    CraftMCPServerConfig,
+    FatalWriteError,
+    FileSet,
+    RetriableWriteError,
+    SandboxInfo,
+    SandboxResource,
+    SandboxResourceKind,
+    SnapshotResult,
+)
+from onyx.server.features.build.sandbox.nextjs_dev import (
+    allowed_dev_origins,
+    build_webapp_restore_script,
+)
+from onyx.server.features.build.sandbox.resources import (
+    remaining_request_timeout,
+    sandbox_resource_from_labels,
+)
 from onyx.server.features.build.sandbox.serve_transport import ServeConnectionInfo
+from onyx.server.features.build.sandbox.session_workspace import (
+    MANAGED_SKILLS_PATH,
+    MANAGED_USER_LIBRARY_PATH,
+    SESSIONS_ROOT,
+    build_opencode_dependency_setup_command,
+    build_session_workspace_setup_script,
+    build_workspace_exists_check_script,
+)
 from onyx.server.features.build.sandbox.snapshot_manager import SnapshotManager
 from onyx.server.features.build.sandbox.util.agent_instructions import (
     ATTACHMENTS_SECTION_CONTENT,
-)
-from onyx.server.features.build.sandbox.util.agent_instructions import (
     generate_agent_instructions,
 )
-from onyx.server.features.build.sandbox.util.opencode_config import (
-    build_multi_provider_opencode_config,
+from onyx.server.features.build.sandbox.util.api_url_check import (
+    validate_sandbox_api_url,
 )
+from onyx.server.features.build.sandbox.util.opencode_config import (
+    build_opencode_base_config,
+    build_provider_opencode_config,
+)
+from onyx.server.features.build.timeouts import (
+    BULK_TRANSFER_TIMEOUT_SECONDS,
+    POLL_INTERVAL_SECONDS,
+    PROVISION_DEADLINE_SECONDS,
+)
+from onyx.server.features.build.utils import get_opencode_disabled_tools
+from onyx.server.settings.store import load_settings
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
@@ -147,28 +189,18 @@ LABEL_USER_ID = "onyx.app/user-id"
 
 # Path conventions inside the sandbox container — must match the K8s image.
 WORKSPACE_ROOT = "/workspace"
-SESSIONS_ROOT = f"{WORKSPACE_ROOT}/sessions"
 # Opencode's data home (its XDG_DATA_HOME); matches entrypoint.sh's default. It
 # lives in the container writable layer, not the per-sandbox volume, so it is
 # durable only via the FileStore history snapshot. Its basename must equal the
 # daemon archive's root dir, so put_archive at WORKSPACE_ROOT lands the restored
 # tree here (see _maybe_restore_opencode_history).
 OPENCODE_DATA_DIR = f"{WORKSPACE_ROOT}/.opencode-data"
-TEMPLATES_OUTPUTS_PATH = f"{WORKSPACE_ROOT}/templates/outputs"
-MANAGED_SKILLS_PATH = f"{WORKSPACE_ROOT}/managed/skills"
-MANAGED_USER_LIBRARY_PATH = f"{WORKSPACE_ROOT}/managed/user_library"
 SANDBOX_EXEC_USER = "1000:1000"
 # Docker exec bypasses firewall-init.sh's setpriv environment workaround, so
 # sandbox-user execs must carry the uid/gid and user HOME together.
 SANDBOX_EXEC_ENV = {"HOME": "/home/sandbox", "USER": "sandbox"}
 SANDBOX_TMP_PATH = "/tmp"  # noqa: S108 - sandbox-local scratch mount.
 SANDBOX_TMPFS_OPTIONS = "rw,nosuid,nodev,size=5g,mode=1777"
-
-# Mirror the K8s constants in ``kubernetes_sandbox_manager`` (POD_READY_*),
-# which are also module-level and not env-tunable.
-CONTAINER_READY_TIMEOUT_SECONDS = 120
-CONTAINER_READY_POLL_INTERVAL_SECONDS = 1.0
-
 
 # Egress proxy file paths inside the sandbox container. Matched by
 # ``firewall-init.sh``: ``CA_SRC`` defaults to ``/sandbox-ca/ca.crt`` and
@@ -187,6 +219,10 @@ _OPENCODE_SESSION_TAG_PLUGIN_PATH = "/workspace/opencode-plugins/session-proxy-t
 # Surfaces the no-op `connect_app` tool; always on. Its "ask" permission is what
 # the api-server intercepts to drive the connect-app OAuth flow.
 _OPENCODE_CONNECT_APP_PLUGIN_PATH = "/workspace/opencode-plugins/connect-app.ts"
+# Soft turn-budget wrap-up steer (reads the per-turn deadline stamp).
+_OPENCODE_TURN_BUDGET_PLUGIN_PATH = "/workspace/opencode-plugins/turn-budget.ts"
+# Surfaces the `webapp` tool (start/status/logs/restart); always on.
+_OPENCODE_WEBAPP_PLUGIN_PATH = "/workspace/opencode-plugins/webapp.ts"
 _MUTABLE_SANDBOX_IMAGE_TAGS = {"latest", "beta", "edge"}
 
 # In-container opencode-history archive builder: reuses the sandbox_daemon
@@ -251,50 +287,6 @@ def _stream_stdout_from_container_as_sandbox_user(
     )
 
 
-def _build_nextjs_start_script(
-    session_path: str,
-    nextjs_port: int,
-    check_node_modules: bool = False,
-) -> str:
-    """Shell script to spawn Next.js in the background and record its PID."""
-    install_check = ""
-    if check_node_modules:
-        install_check = f"""
-if [ ! -d "node_modules" ]; then
-    echo "Installing dependencies with bun..."
-    BUN_INSTALL_CACHE_DIR={BUN_CACHE_DIR} \
-        bun install --frozen-lockfile --backend=hardlink
-fi
-"""
-
-    return f"""
-set -e
-cd {session_path}/outputs/web
-{install_check}
-export ONYX_WEBAPP_BASE_PATH="/api/build/sessions/$(basename {session_path})/webapp"
-if grep -q "WEBAPP_ASSET_PREFIX" next.config.ts 2>/dev/null; then
-    cat > next.config.ts <<'EOF'
-import type {{ NextConfig }} from "next";
-
-const webappBasePath = process.env.ONYX_WEBAPP_BASE_PATH || undefined;
-
-const nextConfig: NextConfig = {{
-  ...(webappBasePath
-    ? {{ basePath: webappBasePath, assetPrefix: webappBasePath }}
-    : {{}}),
-}};
-
-export default nextConfig;
-EOF
-fi
-echo "Starting Next.js dev server on port {nextjs_port}..."
-nohup bun run dev -- -H 0.0.0.0 -p {nextjs_port} > {session_path}/nextjs.log 2>&1 &
-NEXTJS_PID=$!
-echo "Next.js server started with PID $NEXTJS_PID"
-echo $NEXTJS_PID > {session_path}/nextjs.pid
-"""
-
-
 def _sandbox_container_name(sandbox_id: str | UUID) -> str:
     """Container name derived from sandbox ID. Matches K8s ``sandbox-<id8>``."""
     return f"sandbox-{str(sandbox_id)[:8]}"
@@ -303,30 +295,6 @@ def _sandbox_container_name(sandbox_id: str | UUID) -> str:
 def _sandbox_volume_name(sandbox_id: str | UUID) -> str:
     """Per-sandbox named volume holding ``/workspace/sessions``."""
     return f"{SANDBOX_DOCKER_VOLUME_PREFIX}{str(sandbox_id)[:8]}"
-
-
-def _container_llm_configs(
-    all_llm_configs: list[LLMProviderConfig] | None,
-    llm_config: LLMProviderConfig,
-    *,
-    proxy_enabled: bool,
-) -> list[LLMProviderConfig]:
-    """Provider configs to bake into the container's opencode.json.
-
-    The Docker analog of K8s ``_placeholder_llm_configs``: when the egress proxy
-    is enabled, real keys are swapped for the placeholder (the proxy injects the
-    live key on the wire); ``api_key=None`` providers (e.g. Ollama) are left
-    untouched so the placeholder never reaches the LLM.
-    """
-    configs = all_llm_configs or [llm_config]
-    if not proxy_enabled:
-        return configs
-    return [
-        c.model_copy(update={"api_key": SANDBOX_PROXY_INJECTED_PLACEHOLDER})
-        if c.api_key
-        else c
-        for c in configs
-    ]
 
 
 def _sanitize_relative_path(path: str) -> str:
@@ -349,26 +317,59 @@ def _validate_strict_path(path: str) -> None:
         raise ValueError("Invalid path: contains disallowed characters")
 
 
+def _validate_opencode_history_archive(archive_bytes: bytes) -> None:
+    """Rejects members that would land outside ``OPENCODE_DATA_DIR``.
+
+    The archive is built inside the sandbox, but ``put_archive`` extracts it as
+    the Docker daemon, so an unchecked member could plant a root-run file (e.g.
+    ``firewall-init.sh``) anywhere under ``WORKSPACE_ROOT``.
+    """
+    archive_root = posixpath.basename(OPENCODE_DATA_DIR)
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tar:
+            members = tar.getmembers()
+    except (tarfile.TarError, EOFError) as e:
+        # A truncated gzip stream raises EOFError, not TarError.
+        raise RuntimeError(f"Opencode history archive is unreadable: {e}") from e
+
+    for member in members:
+        if not (member.isfile() or member.isdir()):
+            raise RuntimeError(
+                f"Opencode history archive member is not a file or directory: "
+                f"{member.name}"
+            )
+        name = posixpath.normpath(member.name)
+        if (
+            member.name.startswith("/")
+            or ".." in member.name.split("/")
+            or (name != archive_root and not name.startswith(f"{archive_root}/"))
+        ):
+            raise RuntimeError(
+                f"Opencode history archive member escapes {archive_root}: {member.name}"
+            )
+
+
 _COMPOSE_INTERNAL_HOSTNAMES = {
     "api_server",
     "background",
     "relational_db",
     "cache",
     "minio",
+    "object-store",
     "model_server",
     "indexing_model_server",
     "inference_model_server",
     "web_server",
-    "vespa",
+    "opensearch",
 }
 
 
 def _looks_like_internal_compose_host(url: str) -> bool:
     """Heuristic: Does ``url`` reference a compose-internal service hostname?
 
-    Used to warn deployers that pointed SANDBOX_API_SERVER_URL at the
-    api_server's compose DNS name. Sandboxes can't resolve that — they only join
-    the craft bridge network — so the URL must be the public Onyx URL.
+    Used to warn deployers that pointed ONYX_SERVER_URL at a service available
+    only on Compose's default network. Sandboxes can resolve the dedicated
+    ``onyx-craft-api`` alias, but not these unrelated service names.
     """
     if not url:
         return False
@@ -407,6 +408,7 @@ def build_sandbox_labels(
     tenant_id: str,
     user_id: UUID | None,
     compose_project: str | None = None,
+    provisioning_attempt_number: int | None = None,
 ) -> dict[str, str]:
     """Standard label set for sandbox-owned docker resources.
 
@@ -414,8 +416,12 @@ def build_sandbox_labels(
     Desktop groups sandbox containers under the same "onyx" stack header as
     api_server/postgres/redis/etc. Auto-detected by ``DockerSandboxManager``
     from its own container's labels.
+
+    ``provisioning_attempt_number`` is stamped on containers (not the per-sandbox
+    volume, which persists across generations) for attribution.
     """
     labels: dict[str, str] = {
+        LABEL_DOCKER_NETWORK: SANDBOX_DOCKER_NETWORK,
         LABEL_COMPONENT: LABEL_COMPONENT_VALUE,
         LABEL_SANDBOX_ID: str(sandbox_id),
         LABEL_TENANT_ID: tenant_id,
@@ -425,12 +431,15 @@ def build_sandbox_labels(
         labels[LABEL_USER_ID] = str(user_id)
     if compose_project:
         labels["com.docker.compose.project"] = compose_project
+    if provisioning_attempt_number is not None:
+        labels[LABEL_PROVISIONING_ATTEMPT] = str(provisioning_attempt_number)
     return labels
 
 
 # Sandbox should reach loopback directly; everything else (api server included)
 # goes through the proxy.
-_NO_PROXY_LIST = "127.0.0.1,localhost"
+_IPV4_LISTEN_HOST = "0.0.0.0"  # noqa: S104 — isolated sandbox bridge listener
+_NO_PROXY_LIST = "127.0.0.1,localhost,::1"
 
 
 def _proxy_env_vars(
@@ -525,9 +534,11 @@ def build_container_create_kwargs(
     cpu_limit: float,
     opencode_password: str,
     opencode_config_json: str,
+    provisioning_attempt_number: int,
     compose_project: str | None = None,
     sandbox_proxy_host: str | None = None,
     proxy_ca_volume_name: str | None = None,
+    listen_host: str = _IPV4_LISTEN_HOST,
 ) -> ContainerCreateKwargs:
     """Builds the kwargs dict for ``DockerClient.containers.create``.
 
@@ -535,8 +546,9 @@ def build_container_create_kwargs(
 
     Legacy (proxy disabled, default in tests/dev without proxy stack):
 
-    - **Env is a fixed allowlist**: ONYX_PAT, ONYX_SERVER_URL, plus
-      ``OPENCODE_SERVER_PASSWORD`` and ``OPENCODE_CONFIG_CONTENT``.
+    - **Env is a fixed allowlist**: ONYX_PAT, ONYX_SERVER_URL,
+      ONYX_API_PREFIX, ``OPENCODE_SERVER_PASSWORD``, and
+      ``OPENCODE_CONFIG_CONTENT``.
       No caller can inject anything else. No S3/MinIO/Postgres/Redis
       credentials. No compose service hostnames.
     - **No host mounts**: only the per-sandbox named volume mounted at
@@ -545,8 +557,8 @@ def build_container_create_kwargs(
       ``security_opt=no-new-privileges``, ``privileged=False``.
     - **Single network**: joins only the caller-supplied ``network`` (the
       dedicated ``onyx_craft_sandbox`` bridge). Does NOT join compose's default
-      network; api_server / postgres / redis / minio are unreachable by service
-      name.
+      network; the dedicated API alias is supported there, while postgres,
+      redis, and object-store remain unreachable by service name.
 
     Proxy-enabled (``sandbox_proxy_host`` set; production self-host compose with
     ``--include-craft``):
@@ -554,12 +566,10 @@ def build_container_create_kwargs(
     - Env layered with ``HTTPS_PROXY`` / SDK CA vars + the ``firewall-init.sh``
       contract vars (``SANDBOX_PROXY_HOST``, ``SANDBOX_PROXY_PORT``,
       ``SANDBOX_PROXY_BOOTSTRAP_MODE=entrypoint``, ``CA_BUNDLE_SRC``/``DST``).
-      The legacy 4-key core is preserved; proxy keys
+      The legacy 5-key core is preserved; proxy keys
       are layered on top.
-    - ``ONYX_PAT`` and the opencode ``api_key`` are replaced with
-      ``SANDBOX_PROXY_INJECTED_PLACEHOLDER``; the proxy reads the real values
-      from Postgres and injects them on the wire (OnyxPatResolver,
-      LLMProviderKeyResolver). The sandbox never sees the raw credentials.
+    - ``ONYX_PAT`` is replaced with ``SANDBOX_PROXY_INJECTED_PLACEHOLDER``;
+      the proxy reads the real value from Postgres and injects it on the wire.
     - ``entrypoint=["/workspace/firewall-init.sh"]`` overrides the image's baked
       ENTRYPOINT (which Docker would otherwise prepend to ``command``, silently
       bypassing the init); ``command=["/workspace/entrypoint.sh"]`` becomes the
@@ -582,33 +592,41 @@ def build_container_create_kwargs(
       ``firewall-init.sh`` to read ``ca.crt``. That volume also contains
       root-only ``ca.key``; the agent runs as UID 1000 after init.
 
-    ``ONYX_SERVER_URL`` must be the *public* Onyx URL (the one onyx-cli inside
-    the sandbox will hit over HTTPS) — not an internal compose DNS name. We emit
-    a warning if it looks like the latter, since reaching it would require the
-    sandbox to be on the compose default network.
+    ``ONYX_SERVER_URL`` is the complete API base used by onyx-cli inside the
+    sandbox. The default ``onyx-craft-api`` alias is attached to the sandbox
+    bridge; we warn about other Compose DNS names because they exist only on the
+    default network.
 
     ``opencode_password`` is generated per-provision by the manager and injected
     as the env var named by ``OPENCODE_SERVER_PASSWORD``. The api_server reads
     it back via ``docker inspect`` rather than persisting it on disk.
-    ``opencode_config_json`` is the full ``opencode.json`` content
-    (single-provider for Docker today), surfaced as ``OPENCODE_CONFIG_CONTENT``
-    for opencode-serve to load at startup.
+    ``opencode_config_json`` is the base ``opencode.json`` content surfaced as
+    ``OPENCODE_CONFIG_CONTENT`` for opencode-serve to load at startup; each
+    workspace provides its gateway catalog in a session-local config.
     """
-    if _looks_like_internal_compose_host(api_server_url):
+    if not sandbox_proxy_host and _looks_like_internal_compose_host(api_server_url):
         logger.warning(
-            "SANDBOX_API_SERVER_URL=%s looks like an internal compose hostname. Sandboxes only "
-            "join the craft bridge network and reach the API server like any other public client, "
-            "so this URL must resolve publicly (e.g. https://onyx.your-org.com). Internal DNS will "
-            "fail and the agent will see 'connection refused'.",
+            "ONYX_SERVER_URL=%s looks like an internal compose hostname. Sandboxes only "
+            "join the craft bridge network, so default-network DNS will fail. Use the "
+            "http://onyx-craft-api:8080 bridge alias or a public API base such as "
+            "https://onyx.your-org.com/api.",
             api_server_url,
         )
-
     env: dict[str, str] = {
         "ONYX_PAT": onyx_pat,
         "ONYX_SERVER_URL": api_server_url,
+        # The deployment URL is already the exact API base. Disable the CLI's
+        # compatibility prefix for direct services and prefixed ingress URLs.
+        "ONYX_API_PREFIX": "",
         OPENCODE_SERVER_PASSWORD: opencode_password,
         "OPENCODE_CONFIG_CONTENT": opencode_config_json,
+        # In the container env so a dev server the agent starts by hand
+        # inherits the allowlist the managed start path also sets.
+        "ONYX_WEBAPP_ALLOWED_DEV_ORIGINS": allowed_dev_origins(),
     }
+
+    if listen_host != _IPV4_LISTEN_HOST:
+        env["SANDBOX_LISTEN_HOST"] = listen_host
 
     security_opts = ["no-new-privileges:true"]
     ports: dict[str, tuple[str, int | None]] = {}
@@ -662,7 +680,11 @@ def build_container_create_kwargs(
         "command": command,
         "detach": True,
         "labels": build_sandbox_labels(
-            sandbox_id, tenant_id, user_id, compose_project=compose_project
+            sandbox_id,
+            tenant_id,
+            user_id,
+            compose_project=compose_project,
+            provisioning_attempt_number=provisioning_attempt_number,
         ),
         "user": user,
         "cap_drop": ["ALL"],
@@ -689,28 +711,12 @@ def build_container_create_kwargs(
 class DockerSandboxManager(SandboxManager):
     """Sandbox manager that drives the host Docker Engine.
 
-    Singleton; use :func:`get_sandbox_manager` to obtain the instance.
+    Process-wide instance is cached by :func:`get_sandbox_manager`.
     """
-
-    _instance: "DockerSandboxManager | None" = None
-    _lock = threading.Lock()
 
     supports_opencode_history_persistence = True
 
-    def __new__(cls) -> "DockerSandboxManager":
-        if cls._instance is None:
-            with cls._lock:
-                if cls._instance is None:
-                    # Publish to the cache only after _initialize() succeeds, so
-                    # a transient init failure (e.g. the Docker socket briefly
-                    # unavailable) can't leave a half-built singleton that every
-                    # later caller reuses; the next call retries instead.
-                    instance = super().__new__(cls)
-                    instance._initialize()
-                    cls._instance = instance
-        return cls._instance
-
-    def _initialize(self) -> None:
+    def __init__(self) -> None:
         # Mirrors the K8s posture from #11604: the proxy is mandatory whenever
         # craft is enabled.
         if not SANDBOX_PROXY_HOST:
@@ -721,6 +727,9 @@ class DockerSandboxManager(SandboxManager):
             )
 
         self._docker = DockerClient(base_url=f"unix://{SANDBOX_DOCKER_SOCKET}")
+        self._cleanup_docker = DockerClient(
+            base_url=f"unix://{SANDBOX_DOCKER_SOCKET}", timeout=15
+        )
         self._image = SANDBOX_CONTAINER_IMAGE
         self._image_checked = False
         self._image_check_lock = threading.Lock()
@@ -844,9 +853,10 @@ class DockerSandboxManager(SandboxManager):
             )
         return c
 
-    def _wait_for_container_running(self, container: Container) -> bool:
-        start_time = time.time()
-        while time.time() - start_time < CONTAINER_READY_TIMEOUT_SECONDS:
+    def _wait_for_container_running(
+        self, container: Container, deadline: float
+    ) -> bool:
+        while time.monotonic() < deadline:
             container.reload()
             state = (container.attrs or {}).get("State") or {}
             status = state.get("Status")
@@ -857,7 +867,7 @@ class DockerSandboxManager(SandboxManager):
                 raise RuntimeError(
                     f"Sandbox container {container.name} exited unexpectedly. Logs:\n{logs[:2000]}"
                 )
-            time.sleep(CONTAINER_READY_POLL_INTERVAL_SECONDS)
+            time.sleep(POLL_INTERVAL_SECONDS)
         return False
 
     def provision(
@@ -865,17 +875,29 @@ class DockerSandboxManager(SandboxManager):
         sandbox_id: UUID,
         user_id: UUID,
         tenant_id: str,
-        llm_config: LLMProviderConfig,
-        onyx_pat: str | None = None,
-        *,
-        all_llm_configs: list[LLMProviderConfig] | None = None,
+        onyx_pat: str | None,
+        provisioning_attempt_number: int,
+    ) -> SandboxInfo:
+        with sandbox_provision_lock(sandbox_id, tenant_id):
+            return self._provision(
+                sandbox_id, user_id, tenant_id, onyx_pat, provisioning_attempt_number
+            )
+
+    def _provision(
+        self,
+        sandbox_id: UUID,
+        user_id: UUID,
+        tenant_id: str,
+        onyx_pat: str | None,
+        provisioning_attempt_number: int,
     ) -> SandboxInfo:
         if not onyx_pat:
             raise ValueError("onyx_pat is required for Docker sandbox provisioning.")
-        if not SANDBOX_API_SERVER_URL:
+        if not ONYX_SERVER_URL:
             raise ValueError(
-                "SANDBOX_API_SERVER_URL must be set for Docker sandbox provisioning."
+                "ONYX_SERVER_URL must be set for Docker sandbox provisioning."
             )
+        validate_sandbox_api_url(ONYX_SERVER_URL)
 
         logger.info(
             "Provisioning Docker sandbox %s for user %s, tenant %s.",
@@ -896,30 +918,24 @@ class DockerSandboxManager(SandboxManager):
             # opencode-serve reads provider config from env at startup; must be
             # in create_kwargs before the container ever runs.
             opencode_password = secrets.token_urlsafe(32)
-            # connect_app is always loaded; the egress-tagging plugin only when
-            # the proxy is wired up (else it no-ops — no HTTP(S)_PROXY to re-tag).
-            plugins = [_OPENCODE_CONNECT_APP_PLUGIN_PATH]
+            # connect_app, turn_budget, and webapp are always loaded; the
+            # egress-tagging plugin only when the proxy is wired up (else it
+            # no-ops — no HTTP(S)_PROXY to re-tag).
+            plugins = [
+                _OPENCODE_CONNECT_APP_PLUGIN_PATH,
+                _OPENCODE_TURN_BUDGET_PLUGIN_PATH,
+                _OPENCODE_WEBAPP_PLUGIN_PATH,
+            ]
             if SANDBOX_PROXY_HOST:
                 plugins.append(_OPENCODE_SESSION_TAG_PLUGIN_PATH)
-            # Proxy posture: Real PAT + LLM api_key never enter the sandbox. The
-            # proxy reads `Sandbox.encrypted_pat` and the per-provider key from
-            # Postgres, swaps the placeholder for the real bearer on the wire
-            # (OnyxPatResolver, LLMProviderKeyResolver).
             container_onyx_pat = (
                 SANDBOX_PROXY_INJECTED_PLACEHOLDER if SANDBOX_PROXY_HOST else onyx_pat
             )
-            provider_configs = _container_llm_configs(
-                all_llm_configs, llm_config, proxy_enabled=bool(SANDBOX_PROXY_HOST)
+            opencode_config = build_opencode_base_config(
+                disabled_tools=get_opencode_disabled_tools(),
+                plugins=plugins,
             )
-            opencode_config_json = json.dumps(
-                build_multi_provider_opencode_config(
-                    providers=provider_configs,
-                    default_provider=llm_config.provider,
-                    default_model=llm_config.model_name,
-                    disabled_tools=OPENCODE_DISABLED_TOOLS,
-                    plugins=plugins,
-                )
-            )
+            opencode_config_json = json.dumps(opencode_config)
             self._ensure_sandbox_image()
             self._ensure_sandbox_network()
             volume_name = self._ensure_sandbox_volume(sandbox_id, tenant_id)
@@ -931,6 +947,7 @@ class DockerSandboxManager(SandboxManager):
                 volume_name=volume_name,
                 opencode_password=opencode_password,
                 opencode_config_json=opencode_config_json,
+                provisioning_attempt_number=provisioning_attempt_number,
             )
 
         if created_fresh:
@@ -947,12 +964,19 @@ class DockerSandboxManager(SandboxManager):
                     f"Failed to provision sandbox container {container.name}: {e}"
                 ) from e
 
-        if not self._wait_for_container_running(container):
+        # One deadline shared by the readiness phases. Started here, after the
+        # image pull: a cold pull of the sandbox image can legitimately take
+        # minutes and must not eat the container's own startup budget.
+        deadline = time.monotonic() + PROVISION_DEADLINE_SECONDS
+
+        if not self._wait_for_container_running(container, deadline):
             raise RuntimeError(
                 f"Timeout waiting for sandbox container {container.name} to be running."
             )
 
-        if not self._wait_for_opencode_serve_ready(sandbox_id):
+        if not self._wait_for_opencode_serve_ready(
+            sandbox_id, timeout=deadline - time.monotonic()
+        ):
             raise RuntimeError(
                 f"opencode-serve never became ready in sandbox container {container.name}."
             )
@@ -1019,6 +1043,7 @@ class DockerSandboxManager(SandboxManager):
         volume_name: str,
         opencode_password: str,
         opencode_config_json: str,
+        provisioning_attempt_number: int,
     ) -> tuple[Container, bool]:
         """
         Creates (not starts) the container; returns ``(container,
@@ -1032,14 +1057,22 @@ class DockerSandboxManager(SandboxManager):
         # build_container_create_kwargs to layer on the legacy posture without
         # bifurcating this call site.
         proxy_host = SANDBOX_PROXY_HOST or None
+        network: Network = self._docker.networks.get(self._network_name)
+        # Match the sandbox bridge; dual-stack bridges retain IPv4 listeners.
+        listen_host: str = (
+            "::"
+            if network.attrs.get("EnableIPv4", True) is False
+            else _IPV4_LISTEN_HOST
+        )
         create_kwargs = build_container_create_kwargs(
             sandbox_id=sandbox_id,
             user_id=user_id,
             tenant_id=tenant_id,
             image=self._image,
             onyx_pat=onyx_pat,
-            api_server_url=SANDBOX_API_SERVER_URL,
+            api_server_url=ONYX_SERVER_URL,
             network=self._network_name,
+            listen_host=listen_host,
             volume_name=volume_name,
             memory_limit=self._memory_limit,
             cpu_limit=self._cpu_limit,
@@ -1048,15 +1081,22 @@ class DockerSandboxManager(SandboxManager):
             compose_project=self._compose_project,
             sandbox_proxy_host=proxy_host,
             proxy_ca_volume_name=(SANDBOX_PROXY_CA_VOLUME_NAME if proxy_host else None),
+            provisioning_attempt_number=provisioning_attempt_number,
         )
         # create (not run) so the caller can put_archive history before start.
-        # detach is run-only.
-        run_kwargs = dict(create_kwargs)
+        # detach is run-only. Widening to a plain kwargs dict is deliberate:
+        # `detach` is required on ContainerCreateKwargs, so it cannot be popped
+        # while keeping the TypedDict type. The strict typing still applies where
+        # it matters, at the build_container_create_kwargs return.
+        run_kwargs: dict[str, Any] = dict(create_kwargs)
         run_kwargs.pop("detach", None)
         try:
             return self._docker.containers.create(**run_kwargs), True
         except APIError as e:
-            if "Conflict" in str(e) or getattr(e, "status_code", None) == 409:
+            if (
+                "Conflict" in str(e)
+                or getattr(e, "status_code", None) == 409  # ods: ignore[getattr]
+            ):
                 logger.info("Sandbox container %s already exists, reusing.", sandbox_id)
                 return self._require_container(sandbox_id), False
             raise RuntimeError(f"Failed to create sandbox container: {e}") from e
@@ -1064,15 +1104,18 @@ class DockerSandboxManager(SandboxManager):
     def terminate(self, sandbox_id: UUID) -> None:
         self._close_all_sandbox_buses(sandbox_id)
 
+        errors: list[Exception] = []
         container = self._get_container(sandbox_id)
         if container is not None:
             try:
                 container.remove(force=True, v=False)
                 logger.info("Removed sandbox container %s.", container.name)
-            except (APIError, NotFound) as e:
+            except NotFound:
                 logger.warning(
-                    "Error removing sandbox container %s: %s", container.name, e
+                    "Sandbox container %s disappeared during removal.", container.name
                 )
+            except Exception as e:
+                errors.append(e)
 
         # Volume removal is separate so terminate works after manual container
         # rm.
@@ -1083,12 +1126,17 @@ class DockerSandboxManager(SandboxManager):
             logger.info("Removed sandbox volume %s.", volume_name)
         except NotFound:
             pass
-        except APIError as e:
-            logger.warning("Error removing sandbox volume %s: %s", volume_name, e)
+        except Exception as e:
+            errors.append(e)
+
+        if errors:
+            raise RuntimeError(
+                f"Sandbox {sandbox_id} cleanup incomplete: {errors}"
+            ) from errors[0]
 
         logger.info("Terminated Docker sandbox %s.", sandbox_id)
 
-    def health_check(self, sandbox_id: UUID, timeout: float = 60.0) -> bool:  # noqa: ARG002
+    def health_check(self, sandbox_id: UUID, timeout: float) -> bool:  # noqa: ARG002
         container = self._get_container(sandbox_id)
         if container is None:
             return False
@@ -1099,84 +1147,165 @@ class DockerSandboxManager(SandboxManager):
         state = (container.attrs or {}).get("State") or {}
         return state.get("Status") == "running"
 
-    def _render_agents_md(
+    def iter_resources(
+        self, tenant_id: str, deadline: float, sandbox_id: UUID | None = None
+    ) -> Iterator[SandboxResource]:
+        labels = [
+            f"{LABEL_COMPONENT}={LABEL_COMPONENT_VALUE}",
+            f"{LABEL_K8S_MANAGED_BY}={LABEL_K8S_MANAGED_BY_ONYX}",
+            f"{LABEL_TENANT_ID}={tenant_id}",
+        ]
+        if sandbox_id is not None:
+            labels.append(f"{LABEL_SANDBOX_ID}={sandbox_id}")
+        filters: dict[str, str | list[str] | bool] = {"label": labels}
+        verified_volumes: dict[str, str] = {}
+        for kind in (
+            SandboxResourceKind.CONTAINER,
+            SandboxResourceKind.VOLUME,
+        ):
+            remaining_request_timeout(deadline)
+            items = (
+                self._cleanup_docker.containers.list(all=True, filters=filters)
+                if kind == SandboxResourceKind.CONTAINER
+                else self._cleanup_docker.volumes.list(filters=filters)
+            )
+            remaining_request_timeout(deadline)
+            for item in items:
+                remaining_request_timeout(deadline)
+                labels = (
+                    item.attrs.get("Labels")
+                    if kind == SandboxResourceKind.VOLUME
+                    else item.labels
+                )
+                labels = labels or {}
+                resource_network = labels.get(LABEL_DOCKER_NETWORK)
+                if (
+                    resource_network is not None
+                    and resource_network != self._network_name
+                ):
+                    continue
+                if resource_network is None:
+                    project_matches = (
+                        bool(self._compose_project)
+                        and labels.get("com.docker.compose.project")
+                        == self._compose_project
+                    )
+                    network_matches = (
+                        kind == SandboxResourceKind.CONTAINER
+                        and self._network_name
+                        in (item.attrs.get("NetworkSettings", {}).get("Networks") or {})
+                    )
+                    volume_matches = kind == SandboxResourceKind.VOLUME and (
+                        verified_volumes.get(item.name) == labels.get(LABEL_SANDBOX_ID)
+                    )
+                    if not (project_matches or network_matches or volume_matches):
+                        logger.warning(
+                            "Retaining Docker resource %s without verified deployment ownership",
+                            item.name,
+                        )
+                        continue
+                resource = sandbox_resource_from_labels(
+                    kind=kind,
+                    name=item.name,
+                    instance_id=item.id
+                    if kind == SandboxResourceKind.CONTAINER
+                    else item.attrs["CreatedAt"],
+                    created_at=item.attrs["Created"]
+                    if kind == SandboxResourceKind.CONTAINER
+                    else item.attrs["CreatedAt"],
+                    labels=labels,
+                    tenant_id=tenant_id,
+                )
+                if resource is not None:
+                    if kind == SandboxResourceKind.CONTAINER:
+                        for mount in item.attrs.get("Mounts") or []:
+                            if mount.get("Type") == "volume" and mount.get("Name"):
+                                verified_volumes[mount["Name"]] = str(
+                                    resource.sandbox_id
+                                )
+                    yield resource
+
+    def delete_resource(self, resource: SandboxResource, deadline: float) -> None:
+        remaining_request_timeout(deadline)
+        container = None
+        volume = None
+        try:
+            if resource.kind == SandboxResourceKind.CONTAINER:
+                container = self._cleanup_docker.containers.get(resource.instance_id)
+                labels = container.labels or {}
+            elif resource.kind == SandboxResourceKind.VOLUME:
+                volume = self._cleanup_docker.volumes.get(resource.name)
+                if volume.attrs["CreatedAt"] != resource.instance_id:
+                    raise RuntimeError(f"Volume identity changed: {resource.name}")
+                labels = volume.attrs.get("Labels") or {}
+            else:
+                raise ValueError(f"Unsupported Docker resource: {resource.kind}")
+            if (
+                labels.get(LABEL_SANDBOX_ID) != str(resource.sandbox_id)
+                or labels.get(LABEL_TENANT_ID) != resource.tenant_id
+                or labels.get(LABEL_K8S_MANAGED_BY) != LABEL_K8S_MANAGED_BY_ONYX
+            ):
+                raise RuntimeError(f"Resource ownership changed: {resource.name}")
+            remaining_request_timeout(deadline)
+            if container is not None:
+                container.remove(force=True, v=False)
+            elif volume is not None:
+                # Docker rejects removal while any container still uses the volume.
+                volume.remove(force=False)
+        except NotFound:
+            return
+
+    def _build_agents_md(
         self,
         *,
-        llm_config: LLMProviderConfig,
-        nextjs_port: int | None,
-        skills_section: str,
+        agent_provider: str | None,
+        agent_model: str | None,
         connectable_apps_section: str,
         user_name: str | None = None,
     ) -> str:
-        """Shell-escaped AGENTS.md for ``printf '%s' '...'``."""
-        agent_instructions = generate_agent_instructions(
+        """Raw (unescaped) AGENTS.md content."""
+        return generate_agent_instructions(
             template_path=self._agent_instructions_template_path,
-            skills_section=skills_section,
             connectable_apps_section=connectable_apps_section,
-            provider=llm_config.provider,
-            model_name=llm_config.model_name,
-            nextjs_port=nextjs_port,
-            disabled_tools=OPENCODE_DISABLED_TOOLS,
+            provider=agent_provider,
+            model_name=agent_model,
+            disabled_tools=get_opencode_disabled_tools(),
             user_name=user_name,
+            organization_instructions=load_settings().craft_instructions,
         )
-        return agent_instructions.replace("'", "'\\''")
 
     def setup_session_workspace(
         self,
         sandbox_id: UUID,
         session_id: UUID,
-        llm_config: LLMProviderConfig,
+        llm_config: CraftLLMProviderConfig,
         nextjs_port: int | None,
-        skills_section: str,
         connectable_apps_section: str,
         user_name: str | None = None,
+        mcp_servers: Sequence[CraftMCPServerConfig] = (),
     ) -> None:
         container = self._require_container(sandbox_id)
         session_path = f"{SESSIONS_ROOT}/{session_id}"
-        agents_md = self._render_agents_md(
-            llm_config=llm_config,
-            nextjs_port=nextjs_port,
-            skills_section=skills_section,
+        agents_md = self._build_agents_md(
+            agent_provider=llm_config.provider,
+            agent_model=llm_config.model_name,
             connectable_apps_section=connectable_apps_section,
             user_name=user_name,
         )
-
-        nextjs_start = (
-            _build_nextjs_start_script(session_path, nextjs_port)
-            if nextjs_port is not None
-            else ""
+        session_opencode_config = json.dumps(
+            build_provider_opencode_config(
+                llm_config,
+                disabled_tools=get_opencode_disabled_tools(),
+                mcp_servers=mcp_servers,
+                session_id=str(session_id),
+            )
         )
-        setup_script = f"""
-set -e
-echo "Creating session directory: {session_path}"
-mkdir -p {session_path}/outputs {session_path}/attachments {session_path}/.opencode
-if [ -d {TEMPLATES_OUTPUTS_PATH} ]; then
-    cp -r {TEMPLATES_OUTPUTS_PATH}/* {session_path}/outputs/
-    # flock+sentinel: serialize concurrent session setups; .ready guards
-    # against a partial cp from a previous interrupted run.
-    (
-        flock -x 9
-        if [ ! -f {BUN_CACHE_DIR}/.ready ]; then
-            echo "Bootstrapping bun cache on workspace volume..."
-            rm -rf {BUN_CACHE_DIR}
-            cp -r {BUN_IMAGE_CACHE_DIR} {BUN_CACHE_DIR} \
-                || {{ echo "ERROR: bun cache bootstrap failed" >&2; exit 1; }}
-            touch {BUN_CACHE_DIR}/.ready
-        fi
-    ) 9>{BUN_CACHE_DIR}.lock
-    cd {session_path}/outputs/web && \
-        BUN_INSTALL_CACHE_DIR={BUN_CACHE_DIR} \
-        bun install --frozen-lockfile --backend=hardlink
-else
-    echo "Warning: outputs template not found at {TEMPLATES_OUTPUTS_PATH}"
-    mkdir -p {session_path}/outputs/web
-fi
-ln -sf {MANAGED_SKILLS_PATH} {session_path}/.opencode/skills
-ln -sf {MANAGED_USER_LIBRARY_PATH} {session_path}/user_library
-printf '%s' '{agents_md}' > {session_path}/AGENTS.md
-{nextjs_start}
-echo "Session workspace setup complete"
-"""
+        setup_script = build_session_workspace_setup_script(
+            session_path=session_path,
+            agents_md=agents_md,
+            session_opencode_config_json=session_opencode_config,
+            nextjs_port=nextjs_port,
+        )
 
         logger.info(
             "Setting up session workspace %s in sandbox %s.", session_id, sandbox_id
@@ -1226,11 +1355,9 @@ echo "Session cleanup complete"
                 ["/bin/sh", "-c", cleanup_script],
             )
         except ExecError as e:
-            logger.warning(
-                "cleanup_session_workspace exec failed for session %s: %s",
-                session_id,
-                e,
-            )
+            raise RuntimeError(
+                f"Failed to clean up session workspace {session_id}"
+            ) from e
 
     def session_workspace_exists(
         self,
@@ -1240,14 +1367,15 @@ echo "Session cleanup complete"
         container = self._get_container(sandbox_id)
         if container is None:
             return False
-        target = f"{SESSIONS_ROOT}/{session_id}/outputs"
         try:
             result = _run_in_container_as_sandbox_user(
                 container,
                 [
                     "/bin/sh",
                     "-c",
-                    f'[ -d "{target}" ] && echo "WORKSPACE_FOUND" || echo "WORKSPACE_MISSING"',
+                    build_workspace_exists_check_script(
+                        f"{SESSIONS_ROOT}/{session_id}"
+                    ),
                 ],
                 check=False,
             )
@@ -1260,15 +1388,51 @@ echo "Session cleanup complete"
             return False
         return "WORKSPACE_FOUND" in result.stdout_text
 
+    def runtime_exists(self, sandbox_id: UUID, tenant_id: str) -> bool:
+        container = self._get_container(sandbox_id)
+        if container is not None:
+            labels = container.labels or {}
+            if (
+                labels.get(LABEL_SANDBOX_ID) != str(sandbox_id)
+                or labels.get(LABEL_TENANT_ID) != tenant_id
+            ):
+                raise RuntimeError("Workspace storage ownership mismatch")
+            return True
+        return False
+
+    def workspace_storage_identity(
+        self, sandbox_id: UUID, tenant_id: str
+    ) -> str | None:
+        try:
+            volume = self._docker.volumes.get(_sandbox_volume_name(sandbox_id))
+        except NotFound:
+            return None
+        labels = volume.attrs.get("Labels") or {}
+        if (
+            labels.get(LABEL_SANDBOX_ID) != str(sandbox_id)
+            or labels.get(LABEL_TENANT_ID) != tenant_id
+        ):
+            raise RuntimeError("Workspace storage ownership mismatch")
+        created_at = volume.attrs["CreatedAt"]
+        if not isinstance(created_at, str) or not created_at:
+            raise RuntimeError("Workspace storage identity missing")
+        return f"{volume.name}:{created_at}"
+
+    def workspace_storage_exists(self, sandbox_id: UUID, tenant_id: str) -> bool:
+        return self.runtime_exists(sandbox_id, tenant_id) or (
+            self.workspace_storage_identity(sandbox_id, tenant_id) is not None
+        )
+
     def list_session_workspaces(self, sandbox_id: UUID) -> list[UUID]:
         container = self._get_container(sandbox_id)
         if container is None:
-            return []
+            raise RuntimeError(
+                f"Cannot discover workspaces without sandbox {sandbox_id}"
+            )
         try:
             result = _run_in_container_as_sandbox_user(
                 container,
-                ["/bin/sh", "-c", f"ls -1 {SESSIONS_ROOT}/ 2>/dev/null || true"],
-                check=False,
+                ["/bin/sh", "-c", f"ls -1 {SESSIONS_ROOT}/"],
             )
         except ExecError as e:
             logger.warning(
@@ -1276,7 +1440,9 @@ echo "Session cleanup complete"
                 sandbox_id,
                 e,
             )
-            return []
+            raise RuntimeError(
+                f"Workspace discovery failed for sandbox {sandbox_id}"
+            ) from e
         out: list[UUID] = []
         for line in result.stdout_text.strip().split("\n"):
             line = line.strip()
@@ -1296,8 +1462,7 @@ echo "Session cleanup complete"
     ) -> SnapshotResult | None:
         container = self._get_container(sandbox_id)
         if container is None:
-            logger.info("create_snapshot: sandbox %s has no container.", sandbox_id)
-            return None
+            raise RuntimeError(f"Cannot snapshot missing sandbox {sandbox_id}")
 
         session_path = f"{SESSIONS_ROOT}/{session_id}"
         # Bail out if there's nothing worth snapshotting.
@@ -1307,21 +1472,27 @@ echo "Session cleanup complete"
                 [
                     "/bin/sh",
                     "-c",
-                    f'[ -d "{session_path}/outputs" ] && echo OK || echo EMPTY',
+                    f'if [ -d "{session_path}/outputs" ] || [ -d "{session_path}/attachments" ]; '
+                    "then printf OK; else printf EMPTY; fi",
                 ],
-                check=False,
             )
-        except ExecError:
+        except ExecError as e:
+            raise RuntimeError(
+                f"Snapshot discovery failed for session {session_id}"
+            ) from e
+        if probe.stdout_text.strip() == "EMPTY":
             return None
-        if "OK" not in probe.stdout_text:
-            return None
+        if probe.stdout_text.strip() != "OK":
+            raise RuntimeError(
+                f"Incomplete snapshot discovery for session {session_id}"
+            )
 
         # Stream tar bytes out of the container through FileStore.
         tar_cmd = [
             "/bin/sh",
             "-c",
             (
-                f"cd {session_path} && tar -czf - "
+                f"cd {session_path} && tar --exclude=outputs/.document-thumbnails -czf - "
                 f"$([ -d outputs ] && echo outputs) "
                 f"$([ -d attachments ] && echo attachments)"
             ),
@@ -1355,7 +1526,7 @@ echo "Session cleanup complete"
         self,
         sandbox_id: UUID,
         tenant_id: str,
-        timeout_seconds: float = 300.0,  # noqa: ARG002 - exec uses the docker client timeout
+        timeout_seconds: float = BULK_TRANSFER_TIMEOUT_SECONDS,  # noqa: ARG002 - exec uses the docker client timeout
     ) -> bool:
         """Captures sandbox-global opencode history to the FileStore.
 
@@ -1456,6 +1627,8 @@ echo "Session cleanup complete"
             )
             return
 
+        _validate_opencode_history_archive(archive_bytes)
+
         try:
             # put_archive untars (gzip ok) into the stopped container's writable layer.
             if not container.put_archive(WORKSPACE_ROOT, archive_bytes):
@@ -1477,9 +1650,9 @@ echo "Session cleanup complete"
         session_id: UUID,
         snapshot_storage_path: str,
         nextjs_port: int | None,
-        llm_config: LLMProviderConfig,
-        skills_section: str,
+        llm_config: CraftLLMProviderConfig,
         connectable_apps_section: str,
+        mcp_servers: Sequence[CraftMCPServerConfig] = (),
     ) -> None:
         container = self._require_container(sandbox_id)
         session_path = f"{SESSIONS_ROOT}/{session_id}"
@@ -1529,7 +1702,7 @@ if [ -f "$web_dir/bun.lock" ]; then
     ) 9>{BUN_CACHE_DIR}.lock
     cd "$web_dir"
     BUN_INSTALL_CACHE_DIR={BUN_CACHE_DIR} \\
-        bun install --frozen-lockfile --backend=hardlink
+        bun install --frozen-lockfile --ignore-scripts --backend=hardlink
 fi
 """
         try:
@@ -1540,54 +1713,90 @@ fi
         except ExecError as e:
             raise RuntimeError(f"Failed to reinstall deps after restore: {e}") from e
 
-        self._regenerate_session_config(
-            container=container,
-            session_path=session_path,
-            llm_config=llm_config,
+        self.regenerate_session_config(
+            sandbox_id=sandbox_id,
+            session_id=session_id,
+            agent_provider=llm_config.provider,
+            agent_model=llm_config.model_name,
             nextjs_port=nextjs_port,
-            skills_section=skills_section,
             connectable_apps_section=connectable_apps_section,
+            llm_config=llm_config,
+            mcp_servers=mcp_servers,
         )
 
         if nextjs_port is not None:
-            start_script = _build_nextjs_start_script(
-                session_path, nextjs_port, check_node_modules=True
+            restore_webapp_script = build_webapp_restore_script(
+                session_path, nextjs_port
             )
             try:
                 _run_in_container_as_sandbox_user(
                     container,
-                    ["/bin/sh", "-c", start_script],
+                    ["/bin/sh", "-c", restore_webapp_script],
                 )
             except ExecError as e:
-                raise RuntimeError(f"Failed to start Next.js after restore: {e}") from e
+                raise RuntimeError(
+                    f"Failed to restore webapp bootstrap script: {e}"
+                ) from e
 
-    def _regenerate_session_config(
+    def regenerate_session_config(
         self,
         *,
-        container: Container,
-        session_path: str,
-        llm_config: LLMProviderConfig,
+        sandbox_id: UUID,
+        session_id: UUID,
+        agent_provider: str | None,
+        agent_model: str | None,
         nextjs_port: int | None,
-        skills_section: str,
         connectable_apps_section: str,
+        user_name: str | None = None,
+        llm_config: CraftLLMProviderConfig | None = None,
+        mcp_servers: Sequence[CraftMCPServerConfig] = (),
     ) -> None:
-        """
-        Rewrite AGENTS.md and the skills symlink post-restore. opencode.json is
-        not written — config lives at container scope via
-        OPENCODE_CONFIG_CONTENT.
-        """
-        agents_md = self._render_agents_md(
-            llm_config=llm_config,
-            nextjs_port=nextjs_port,
-            skills_section=skills_section,
+        """Rewrite generated session configuration and managed symlinks."""
+        # nextjs_port stays in the signature to match the abstract contract
+        # (base.py) shared with restore_snapshot's own webapp-script rewrite;
+        # AGENTS.md no longer embeds it.
+        _ = nextjs_port
+        container = self._require_container(sandbox_id)
+        session_path = f"{SESSIONS_ROOT}/{session_id}"
+        agents_md = self._build_agents_md(
+            agent_provider=agent_provider,
+            agent_model=agent_model,
             connectable_apps_section=connectable_apps_section,
+            user_name=user_name,
         )
+        session_opencode_config = (
+            json.dumps(
+                build_provider_opencode_config(
+                    llm_config,
+                    disabled_tools=get_opencode_disabled_tools(),
+                    mcp_servers=mcp_servers,
+                    session_id=str(session_id),
+                )
+            )
+            if llm_config is not None
+            else None
+        )
+        session_opencode_config_setup = (
+            f"printf '%s' {shlex.quote(session_opencode_config)} > "
+            f"{session_path}/opencode.json"
+            if session_opencode_config is not None
+            else ""
+        )
+        attachments_content_b64 = base64.b64encode(
+            ATTACHMENTS_SECTION_CONTENT.encode()
+        ).decode()
         script = f"""
 set -e
 mkdir -p {session_path}/.opencode
+{build_opencode_dependency_setup_command(session_path)}
 ln -sfn {MANAGED_SKILLS_PATH} {session_path}/.opencode/skills
 ln -sfn {MANAGED_USER_LIBRARY_PATH} {session_path}/user_library
-printf '%s' '{agents_md}' > {session_path}/AGENTS.md
+printf '%s' {shlex.quote(agents_md)} > {session_path}/AGENTS.md
+{session_opencode_config_setup}
+if [ -n "$(find {session_path}/attachments -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+    printf '\n\n' >> {session_path}/AGENTS.md
+    echo '{attachments_content_b64}' | base64 -d >> {session_path}/AGENTS.md
+fi
 """
         try:
             _run_in_container_as_sandbox_user(
@@ -1659,6 +1868,33 @@ printf '%s' '{agents_md}' > {session_path}/AGENTS.md
 
         entries = self._parse_ls_output(output, clean_path)
         return sorted(entries, key=lambda e: (not e.is_directory, e.name.lower()))
+
+    def get_outputs_manifest(
+        self, sandbox_id: UUID, session_id: UUID, *, include_web: bool = False
+    ) -> OutputsManifestResponse:
+        container = self._require_container(sandbox_id)
+        try:
+            # Root-owned interpreter and module: the sandbox user owns
+            # /workspace, so anything under it could be swapped to lie.
+            # workdir=/opt is load-bearing, python -m imports the root-owned
+            # /opt/sandbox_daemon only because cwd leads sys.path. -E -s
+            # ignore PYTHON* env vars and the user site directory.
+            result = _run_in_container_as_sandbox_user(
+                container,
+                [
+                    "/usr/local/bin/python3",
+                    "-E",
+                    "-s",
+                    "-m",
+                    "sandbox_daemon.outputs_manifest",
+                    str(session_id),
+                    *(["--include-web"] if include_web else []),
+                ],
+                workdir="/opt",
+            )
+        except ExecError as e:
+            raise RuntimeError(f"Failed to build outputs manifest: {e}") from e
+        return OutputsManifestResponse.model_validate_json(result.stdout_text)
 
     def _parse_ls_output(self, ls_output: str, base_path: str) -> list[FilesystemEntry]:
         entries: list[FilesystemEntry] = []
@@ -1806,12 +2042,12 @@ echo "$base"
         script = f"""
 if [ -f "{agents_md_path}" ]; then
     if ! grep -q "## Attachments (PRIORITY)" "{agents_md_path}" 2>/dev/null; then
-        if grep -q "## Skills" "{agents_md_path}" 2>/dev/null; then
+        if grep -q "## Connectable apps" "{agents_md_path}" 2>/dev/null; then
             awk -v content="$(echo "{attachments_b64}" | base64 -d)" '
-                /^## Skills/ {{ print content; print ""; }}
+                /^## Connectable apps/ {{ print content; print ""; }}
                 {{ print }}
             ' "{agents_md_path}" > "{agents_md_path}.tmp" && mv "{agents_md_path}.tmp" "{agents_md_path}"
-            echo "ADDED_BEFORE_SKILLS"
+            echo "ADDED_BEFORE_CONNECTABLE_APPS"
         else
             echo "" >> "{agents_md_path}"
             echo "" >> "{agents_md_path}"
@@ -1948,7 +2184,6 @@ echo WRITE_OK"""
             raise ValueError("mount_path is required")
         if ".." in Path(mount_path).parts:
             raise ValueError("mount_path may not contain '..'")
-        container = self._require_container(sandbox_id)
 
         # Build a deterministic tar (sorted, fixed mtime) like the K8s push.
         buf = io.BytesIO()
@@ -1964,32 +2199,47 @@ echo WRITE_OK"""
                 tar.addfile(info, io.BytesIO(data))
         tar_bytes = buf.getvalue()
 
-        target = mount_path
-        # Land atomically: extract into a temp dir alongside the target, then
-        # rename. Matches the K8s push daemon's atomic-swap semantics.
+        # Publish a symlink atomically, matching the daemon's bundle writer.
         script = (
             f"set -e\n"
-            f'target="{target}"\n'
-            f'parent=$(dirname "$target")\n'
-            f'mkdir -p "$parent"\n'
-            f'tmpdir=$(mktemp -d -p "$parent")\n'
-            f"trap 'rm -rf \"$tmpdir\"' EXIT\n"
-            f'tar -xzf - -C "$tmpdir"\n'
-            f'if [ -e "$target" ] && [ ! -L "$target" ]; then\n'
-            f'    rm -rf "$target"\n'
-            f"fi\n"
-            f'if [ -L "$target" ]; then rm -f "$target"; fi\n'
-            f'mv "$tmpdir" "$target"\n'
-            f"trap - EXIT\n"
+            f"target={shlex.quote(mount_path)}\n"
+            'parent=$(dirname "$target")\n'
+            'mkdir -p "$parent"\n'
+            'bundle_prefix="$parent/.bundle-$(basename "$target")-"\n'
+            'tmpdir=$(mktemp -d "${bundle_prefix}XXXXXXXXXX")\n'
+            'link="$tmpdir.link"\n'
+            'trap \'rm -rf "$tmpdir" "$link"\' EXIT\n'
+            'tar -xzf - -C "$tmpdir"\n'
+            'old_target=""\n'
+            'if [ -L "$target" ]; then old_target=$(readlink "$target"); fi\n'
+            'if [ -e "$target" ] && [ ! -L "$target" ]; then\n'
+            '    rm -rf "$target"\n'
+            "fi\n"
+            'ln -s "$tmpdir" "$link"\n'
+            'mv -Tf "$link" "$target"\n'
+            "trap - EXIT\n"
+            # Readers can finish against the prior directory during the grace period.
+            'case "$old_target" in "$bundle_prefix"*)\n'
+            '    case "${old_target#"$bundle_prefix"}" in ""|*/*) ;; *)\n'
+            '        (sleep 60; rm -rf "$old_target") </dev/null >/dev/null 2>&1 &\n'
+            "    ;; esac\n"
+            ";; esac\n"
         )
+
         try:
+            container = self._require_container(sandbox_id)
             _stream_stdin_to_container_as_sandbox_user(
                 container,
                 ["/bin/sh", "-c", script],
                 tar_bytes,
             )
-        except ExecError as e:
-            raise RuntimeError(f"write_files_to_sandbox failed: {e}") from e
+        except (ExecError, APIError) as e:
+            cause = e.__cause__ if isinstance(e, ExecError) else e
+            if isinstance(cause, APIError) and not cause.is_client_error():
+                raise RetriableWriteError(f"write_files_to_sandbox failed: {e}") from e
+            raise FatalWriteError(f"write_files_to_sandbox failed: {e}") from e
+        except (OSError, RequestsConnectionError, Timeout) as e:
+            raise RetriableWriteError(f"write_files_to_sandbox failed: {e}") from e
 
     def get_webapp_url(self, sandbox_id: UUID, port: int) -> str:
         """Returns an http URL the api_server can reach the sandbox on.
@@ -2004,55 +2254,39 @@ echo WRITE_OK"""
             return f"http://{_sandbox_container_name(sandbox_id)}:{port}"
         return f"http://{container.name}:{port}"
 
-    def generate_pptx_preview(
+    def generate_document_preview(
         self,
         sandbox_id: UUID,
         session_id: UUID,
-        pptx_path: str,
+        document_path: str,
         cache_dir: str,
+        *,
+        first_page_only: bool = False,
     ) -> tuple[list[str], bool]:
         container = self._require_container(sandbox_id)
-        clean_pptx = _sanitize_relative_path(pptx_path)
+        clean_document = _sanitize_relative_path(document_path)
         clean_cache = _sanitize_relative_path(cache_dir)
         session_root = f"{SESSIONS_ROOT}/{session_id}"
-        pptx_abs = f"{session_root}/{clean_pptx}"
+        document_abs = f"{session_root}/{clean_document}"
         cache_abs = f"{session_root}/{clean_cache}"
 
+        def run_command(command: list[str]) -> str:
+            return _run_in_container_as_sandbox_user(container, command).stdout_text
+
         try:
-            result = _run_in_container_as_sandbox_user(
-                container,
-                [
-                    "python",
-                    f"{MANAGED_SKILLS_PATH}/pptx/scripts/preview.py",
-                    pptx_abs,
+            self._ensure_document_preview_bundle(sandbox_id, run_command)
+            output = run_command(
+                document_preview_command(
+                    document_abs,
                     cache_abs,
-                ],
+                    session_root,
+                    first_page_only=first_page_only,
+                ),
             )
         except ExecError as e:
-            raise RuntimeError(f"Failed to generate PPTX preview: {e}") from e
+            raise RuntimeError(f"Failed to generate document preview: {e}") from e
 
-        lines = [
-            line.strip()
-            for line in result.stdout_text.strip().split("\n")
-            if line.strip()
-        ]
-        if not lines:
-            raise ValueError("Empty response from PPTX conversion.")
-        if lines[0] == "ERROR_NOT_FOUND":
-            raise ValueError(f"File not found: {pptx_path}")
-        if lines[0] == "ERROR_NO_PDF":
-            raise ValueError("soffice did not produce a PDF file.")
-
-        cached = lines[0] == "CACHED"
-        abs_paths = lines[1:] if lines[0] in ("CACHED", "GENERATED") else lines
-        prefix = f"{session_root}/"
-        rel_paths: list[str] = []
-        for p in abs_paths:
-            if p.startswith(prefix):
-                rel_paths.append(p[len(prefix) :])
-            elif p.endswith(".jpg"):
-                rel_paths.append(p)
-        return rel_paths, cached
+        return parse_document_preview_response(output, session_root)
 
 
 class _GeneratorReader:

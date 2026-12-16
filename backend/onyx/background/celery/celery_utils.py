@@ -1,43 +1,47 @@
 import time
-from collections.abc import Generator
-from collections.abc import Iterator
-from collections.abc import Sequence
-from datetime import datetime
-from datetime import timezone
+from collections.abc import Generator, Iterator, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
-from typing import cast
-from typing import TypeVar
+from typing import Any, TypeVar
 
-import httpx
 from pydantic import BaseModel
 
 from onyx.configs.app_configs import MAX_PRUNING_DOCUMENT_RETRIEVAL_PER_MINUTE
-from onyx.configs.app_configs import VESPA_REQUEST_TIMEOUT
 from onyx.connectors.connector_runner import CheckpointOutputWrapper
 from onyx.connectors.cross_connector_utils.rate_limit_wrapper import rate_limit_builder
-from onyx.connectors.interfaces import BaseConnector
-from onyx.connectors.interfaces import CheckpointedConnector
-from onyx.connectors.interfaces import ConnectorCheckpoint
-from onyx.connectors.interfaces import LoadConnector
-from onyx.connectors.interfaces import PollConnector
-from onyx.connectors.interfaces import SlimConnector
-from onyx.connectors.interfaces import SlimConnectorWithPermSync
-from onyx.connectors.models import ConnectorFailure
-from onyx.connectors.models import Document
-from onyx.connectors.models import HierarchyNode
-from onyx.connectors.models import SlimDocument
-from onyx.file_store.staging import build_tracking_raw_file_callback
-from onyx.file_store.staging import delete_files_best_effort
-from onyx.httpx.httpx_pool import HttpxPool
+from onyx.connectors.interfaces import (
+    BaseConnector,
+    CheckpointedConnector,
+    ConnectorCheckpoint,
+    LoadConnector,
+    PollConnector,
+    SecondsSinceUnixEpoch,
+    SlimConnector,
+    SlimConnectorWithPermSync,
+    prune_listing_honors_indexing_start,
+)
+from onyx.connectors.models import (
+    ConnectorFailure,
+    Document,
+    HierarchyNode,
+    SlimDocument,
+)
+from onyx.file_store.staging import (
+    build_tracking_raw_file_callback,
+    delete_files_best_effort,
+)
 from onyx.indexing.indexing_heartbeat import IndexingHeartbeatInterface
-from onyx.server.metrics.pruning_metrics import inc_pruning_rate_limit_error
-from onyx.server.metrics.pruning_metrics import observe_pruning_enumeration_duration
+from onyx.server.metrics.pruning_metrics import (
+    inc_pruning_rate_limit_error,
+    observe_pruning_enumeration_duration,
+)
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
 
 CT = TypeVar("CT", bound=ConnectorCheckpoint)
+
+_EPOCH_SECONDS: SecondsSinceUnixEpoch = 0.0
 
 
 class SlimConnectorExtractionResult(BaseModel):
@@ -49,6 +53,10 @@ class SlimConnectorExtractionResult(BaseModel):
 
     raw_id_to_parent: dict[str, str | None]
     hierarchy_nodes: list[HierarchyNode]
+    id_to_created_at: dict[str, datetime]
+    # The start the listing applied, None if it listed all documents. A listing
+    # from a start can omit hierarchy nodes that are still live.
+    listed_from: SecondsSinceUnixEpoch | None = None
 
 
 def _checkpointed_batched_items(
@@ -102,6 +110,7 @@ def _get_failure_id(failure: ConnectorFailure) -> str | None:
 class BatchResult(BaseModel):
     raw_id_to_parent: dict[str, str | None]
     hierarchy_nodes: list[HierarchyNode]
+    id_to_created_at: dict[str, datetime]
 
 
 def _extract_from_batch(
@@ -113,6 +122,7 @@ def _extract_from_batch(
     ID dict so that failed-to-retrieve documents are not accidentally pruned.
     """
     ids: dict[str, str | None] = {}
+    id_to_created_at: dict[str, datetime] = {}
     hierarchy_nodes: list[HierarchyNode] = []
     for item in doc_list:
         if isinstance(item, HierarchyNode):
@@ -126,13 +136,20 @@ def _extract_from_batch(
             )
         else:
             ids[item.id] = item.parent_hierarchy_raw_node_id
-    return BatchResult(raw_id_to_parent=ids, hierarchy_nodes=hierarchy_nodes)
+            if item.doc_created_at is not None:
+                id_to_created_at[item.id] = item.doc_created_at
+    return BatchResult(
+        raw_id_to_parent=ids,
+        hierarchy_nodes=hierarchy_nodes,
+        id_to_created_at=id_to_created_at,
+    )
 
 
 def extract_ids_from_runnable_connector(
     runnable_connector: BaseConnector,
     callback: IndexingHeartbeatInterface | None = None,
     connector_type: str = "unknown",
+    start: SecondsSinceUnixEpoch | None = None,
 ) -> SlimConnectorExtractionResult:
     """
     Extract document IDs and hierarchy nodes from a runnable connector.
@@ -142,9 +159,20 @@ def extract_ids_from_runnable_connector(
     so that failed-to-retrieve documents are not accidentally pruned.
 
     Optionally, a callback can be passed to handle the length of each document batch.
+
+    ``start`` (the pair's indexing start) limits the listing to documents from
+    that time on, but only where ``prune_listing_honors_indexing_start`` says
+    the listing filters by the same date as indexing. Otherwise all documents
+    are listed.
     """
+    if start is not None and not prune_listing_honors_indexing_start(
+        type(runnable_connector)
+    ):
+        start = None
+
     all_raw_id_to_parent: dict[str, str | None] = {}
     all_hierarchy_nodes: list[HierarchyNode] = []
+    all_id_to_created_at: dict[str, datetime] = {}
 
     # Pruning only needs doc ids, but non-slim tabular connectors won't yield a
     # doc without staging its CSV. Stage to a tracked list and reap in the finally
@@ -164,21 +192,24 @@ def extract_ids_from_runnable_connector(
     ) = None
 
     if isinstance(runnable_connector, SlimConnector):
-        raw_batch_generator = runnable_connector.retrieve_all_slim_docs()
+        raw_batch_generator = runnable_connector.retrieve_all_slim_docs(start=start)
     elif isinstance(runnable_connector, SlimConnectorWithPermSync):
-        raw_batch_generator = runnable_connector.retrieve_all_slim_docs_perm_sync()
+        raw_batch_generator = runnable_connector.retrieve_all_slim_docs_perm_sync(
+            start=start
+        )
     # If the connector isn't slim, fall back to running it normally to get ids
     elif isinstance(runnable_connector, LoadConnector):
         raw_batch_generator = runnable_connector.load_from_state()
     elif isinstance(runnable_connector, PollConnector):
-        start = datetime(1970, 1, 1, tzinfo=timezone.utc).timestamp()
-        end = datetime.now(timezone.utc).timestamp()
-        raw_batch_generator = runnable_connector.poll_source(start=start, end=end)
+        raw_batch_generator = runnable_connector.poll_source(
+            start=start if start is not None else _EPOCH_SECONDS,
+            end=datetime.now(timezone.utc).timestamp(),
+        )
     elif isinstance(runnable_connector, CheckpointedConnector):
-        start = datetime(1970, 1, 1, tzinfo=timezone.utc).timestamp()
-        end = datetime.now(timezone.utc).timestamp()
         raw_batch_generator = _checkpointed_batched_items(
-            runnable_connector, start, end
+            runnable_connector,
+            start if start is not None else _EPOCH_SECONDS,
+            datetime.now(timezone.utc).timestamp(),
         )
     else:
         raise RuntimeError("Pruning job could not find a valid runnable_connector.")
@@ -207,6 +238,7 @@ def extract_ids_from_runnable_connector(
             doc_batch_processing_func(batch_ids)
             all_raw_id_to_parent.update(batch_ids)
             all_hierarchy_nodes.extend(batch_nodes)
+            all_id_to_created_at.update(batch_result.id_to_created_at)
 
             if callback:
                 callback.progress("extract_ids_from_runnable_connector", len(batch_ids))
@@ -233,6 +265,8 @@ def extract_ids_from_runnable_connector(
     return SlimConnectorExtractionResult(
         raw_id_to_parent=all_raw_id_to_parent,
         hierarchy_nodes=all_hierarchy_nodes,
+        id_to_created_at=all_id_to_created_at,
+        listed_from=start,
     )
 
 
@@ -259,28 +293,6 @@ def celery_is_worker_primary(worker: Any) -> bool:
         return True
 
     return False
-
-
-def httpx_init_vespa_pool(
-    max_keepalive_connections: int,
-    timeout: int = VESPA_REQUEST_TIMEOUT,
-    ssl_cert: str | None = None,
-    ssl_key: str | None = None,
-) -> None:
-    httpx_cert = None
-    httpx_verify = False
-    if ssl_cert and ssl_key:
-        httpx_cert = cast(tuple[str, str], (ssl_cert, ssl_key))
-        httpx_verify = True
-
-    HttpxPool.init_client(
-        name="vespa",
-        cert=httpx_cert,
-        verify=httpx_verify,
-        timeout=timeout,
-        http2=False,
-        limits=httpx.Limits(max_keepalive_connections=max_keepalive_connections),
-    )
 
 
 def make_probe_path(probe: str, hostname: str) -> Path:

@@ -5,6 +5,7 @@ from typing import Any
 
 NAME_FIELD = "Name"
 MODIFIED_FIELD = "LastModifiedDate"
+CREATED_FIELD = "CreatedDate"
 ID_FIELD = "Id"
 ACCOUNT_OBJECT_TYPE = "Account"
 USER_OBJECT_TYPE = "User"
@@ -14,6 +15,13 @@ USER_OBJECT_TYPE = "User"
 # namespaces use `__`). This regex covers all valid SF identifiers and rejects
 # the characters needed for SOQL injection (`'`, `"`, `;`, whitespace, etc.).
 _SF_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+
+
+def resolve_parent_object_types(requested_objects: list[str] | None) -> list[str]:
+    """The parent object types to index when no custom query config is set."""
+    if not requested_objects:
+        return [ACCOUNT_OBJECT_TYPE]
+    return [obj.strip().capitalize() for obj in requested_objects]
 
 
 def is_valid_sf_identifier(name: str) -> bool:

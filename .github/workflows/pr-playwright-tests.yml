@@ -1,24 +1,27 @@
 name: Run Playwright Tests
 concurrency:
-  group: Run-Playwright-Tests-${{ github.workflow }}-${{ github.head_ref || github.event.workflow_run.head_branch || github.run_id }}
-  cancel-in-progress: true
+  # Pushes to main share a group and queue: one run in progress and the
+  # newest one pending, so a burst of merges runs at most twice and every
+  # run finishes (cancelling would starve main while merges keep landing).
+  group: Run-Playwright-Tests-${{ github.workflow }}-${{ github.head_ref || github.event.workflow_run.head_branch || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 on:
-  merge_group:
   pull_request:
-    branches:
-      - main
-      - "release/**"
     # NOTE: Intentionally no `paths:` filter. We always trigger and let the
     # `changes` job below decide whether the real test matrix runs. This
     # avoids the dual-workflow skip pattern where a `paths-ignore`'d skip
     # workflow can race the real workflow's same-named status check under
     # branch protection.
   push:
+    paths-ignore:
+      - "documentation/**"
     tags:
       - "v*.*.*"
-    # TODO: Remove this if we enable merge-queues for release branches.
     branches:
+      # A push to main runs the full suite and updates the S3 baselines.
+      - main
+      # TODO: Remove this if we enable merge-queues for release branches.
       - "release/**"
 
 permissions:
@@ -28,7 +31,6 @@ env:
   # Test Environment Variables
   OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
   SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
-  GEN_AI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
   EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
   FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
   GOOGLE_PSE_API_KEY: ${{ secrets.GOOGLE_PSE_API_KEY }}
@@ -46,10 +48,10 @@ env:
   # writes aren't clobbered by a workflow-level definition. The playwright-tests
   # job always uses the self-hosted mock OIDC IdP
   # (deployment/docker_compose/docker-compose.mcp-oauth-test.yml): no secrets,
-  # deterministic, fork-safe, and gates every PR + merge_group. The
+  # deterministic, fork-safe, and gates every PR. The
   # playwright-tests-oauth-okta job additionally exercises the real Okta org when
-  # OAuth-relevant paths change — required on same-repo PRs, informational on
-  # merge_group.
+  # OAuth-relevant paths change on same-repo PRs (required), and on every push
+  # to main (informational).
   MOCK_OIDC_PORT: 8090
   MCP_OAUTH_AUDIENCE: api://mcp
   MCP_OAUTH_REQUIRED_SCOPES: mcp:use
@@ -68,7 +70,6 @@ env:
   MCP_PER_USER_KEY_SERVER_HOST: 0.0.0.0
   MCP_PER_USER_KEY_SERVER_PUBLIC_HOST: host.docker.internal
 
-  MOCK_LLM_RESPONSE: true
   MCP_TEST_SERVER_PORT: 8004
   MCP_TEST_SERVER_URL: http://host.docker.internal:8004/mcp
   MCP_TEST_SERVER_PUBLIC_URL: http://host.docker.internal:8004/mcp
@@ -83,8 +84,8 @@ env:
 
 jobs:
   changes:
-    # Decides whether the playwright matrix runs. On pull_request / merge_group
-    # we use paths-filter; on push (tags, release branches) we default to
+    # Decides whether the playwright matrix runs. On pull_request we use
+    # paths-filter; on push (main, tags, release branches) we default to
     # `true` so everything runs.
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -94,19 +95,21 @@ jobs:
       pull-requests: read
     outputs:
       playwright: ${{ steps.filter.outputs.playwright || 'true' }}
+      airgap: ${{ steps.filter.outputs.airgap || 'true' }}
       # Whether this change touches MCP-OAuth-relevant code. Drives whether a
       # same-repo PR validates the OAuth spec against the real Okta org instead of
-      # the mock IdP. Defaults to 'false' on events where the filter doesn't run.
-      mcp_oauth: ${{ steps.filter.outputs.mcp_oauth || 'false' }}
+      # the mock IdP. A push to main always runs it; other events without the
+      # filter default to 'false'.
+      mcp_oauth: ${{ steps.filter.outputs.mcp_oauth || (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'true' || 'false' }}
     steps:
       - name: Checkout code
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d
+      - uses: dorny/paths-filter@7b450fff21473bca461d4b92ce414b9d0420d706
         id: filter
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        if: github.event_name == 'pull_request'
         with:
           filters: |
             playwright:
@@ -119,8 +122,41 @@ jobs:
               - '.github/workflows/pr-playwright-tests.yml'
               - '.github/actions/setup-test-license/**'
               - '.github/actions/login-ecr-pullthrough-cache/**'
+              - '.github/actions/dhi-base-images/**'
+            airgap:
+              - 'backend/Dockerfile'
+              - 'backend/Dockerfile.model_server'
+              - 'backend/alembic/**'
+              - 'backend/alembic_tenants/**'
+              - 'backend/model_server/**'
+              - 'backend/onyx/configs/model_configs.py'
+              - 'backend/onyx/db/engine/**'
+              - 'backend/onyx/db/search_settings.py'
+              - 'backend/onyx/document_index/**'
+              - 'backend/onyx/main.py'
+              - 'backend/onyx/natural_language_processing/search_nlp_models.py'
+              - 'backend/onyx/natural_language_processing/utils.py'
+              - 'backend/onyx/setup.py'
+              - 'backend/requirements/**'
+              - 'backend/shared_configs/**'
+              - 'backend/tests/airgap/**'
+              - 'deployment/docker_compose/docker-compose.yml'
+              - 'deployment/docker_compose/docker-compose.airgap-test.yml'
+              - 'deployment/docker_compose/docker-compose.airgap-tls-test.yml'
+              - 'deployment/docker_compose/docker-compose.template.yml'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - '.github/workflows/pr-airgap-deployment-tests.yml'
+              - '.github/workflows/pr-playwright-tests.yml'
+              - '.github/actions/build-model-server-image/**'
+              - '.github/actions/login-ecr-pullthrough-cache/**'
+              - '.github/actions/dhi-base-images/**'
             mcp_oauth:
               - 'backend/onyx/server/features/mcp/**'
+              # A dependency bump (e.g. the mcp SDK) can change OAuth behaviour.
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - 'backend/requirements/**'
               - 'backend/tests/integration/mock_services/mcp_test_server/**'
               - 'web/tests/e2e/mcp/**'
               - 'web/tests/e2e/pages/ActionsPopover.ts'
@@ -129,6 +165,8 @@ jobs:
 
   build-web-image:
     needs: changes
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     if: needs.changes.outputs.playwright == 'true'
     runs-on:
       [
@@ -139,10 +177,10 @@ jobs:
       ]
     timeout-minutes: 10
     steps:
-      - uses: runs-on/action@d141ef83eb66d096ce8afc767e09115a65c63b60
+      - uses: runs-on/action@4e5f72399b6b17f2e79c511c1b38a315a64d22dc
 
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -161,27 +199,50 @@ jobs:
           echo "cache-suffix=${CACHE_SUFFIX}" >> $GITHUB_OUTPUT
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # ratchet:docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # ratchet:docker/setup-buildx-action@v4
 
       - name: Log in to ECR pull-through cache
         uses: ./.github/actions/login-ecr-pullthrough-cache
         with:
           ecr-registry: ${{ vars.ECR_REGISTRY }}
 
+      # web/Dockerfile defaults to the public Node bases. CI builds ship on the hardened
+      # DHI equivalents, passed as build args below.
+      - name: Resolve Docker Hardened Image bases
+        uses: ./.github/actions/dhi-base-images
+        with:
+          docker-username: ${{ secrets.DOCKER_USERNAME }}
+          docker-token: ${{ secrets.DOCKER_TOKEN }}
+          # A PR test image does not ship; build on the public bases if dhi.io is down.
+          required: "false"
+
+      # SKIP_TYPE_CHECK cuts the build time of this image. Types are still checked
+      # by the `typescript-check` prek hook in the Quality Checks PR workflow.
       - name: Build and push Web Docker image
-        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
         with:
           context: ./web
           file: ./web/Dockerfile
           platforms: linux/arm64
           tags: ${{ env.RUNS_ON_ECR_CACHE }}:playwright-test-web-${{ github.run_id }}
+          # Reproducible builds would otherwise retag one digest every run and hit ECR's 1000-tags-per-image cap.
+          labels: ci.run-id=${{ github.run_id }}
           push: true
+          # Attestations attach as ECR referrers to the image digest, which is
+          # stable across runs and caps out at 100 per subject.
+          provenance: false
+          sbom: false
           build-args: |
             BASE_IMAGE_REGISTRY=${{ env.BASE_IMAGE_REGISTRY }}
+            ${{ env.DHI_NODE_BUILD_ARGS }}
+            SKIP_TYPE_CHECK=1
+          # Any pull_request job can push to the RunsOn ECR cache, so only fork PR runs,
+          # which get no secrets, import it. Other runs import only the published image.
           cache-from: |
-            type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:web-cache-${{ github.event.pull_request.head.sha || github.sha }}
-            type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:web-cache-${{ steps.format-branch.outputs.cache-suffix }}
-            type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:web-cache
+            ${{ github.event.pull_request.head.repo.fork && format('type=registry,ref={0}:web-cache-{1}', env.RUNS_ON_ECR_CACHE, github.event.pull_request.head.sha) || '' }}
+            ${{ github.event.pull_request.head.repo.fork && format('type=registry,ref={0}:web-cache-{1}', env.RUNS_ON_ECR_CACHE, steps.format-branch.outputs.cache-suffix) || '' }}
+            ${{ github.event.pull_request.head.repo.fork && format('type=registry,ref={0}:web-cache', env.RUNS_ON_ECR_CACHE) || '' }}
             type=registry,ref=${{ env.BASE_IMAGE_REGISTRY }}/onyxdotapp/onyx-web-server:latest
           cache-to: |
             type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:web-cache-${{ github.event.pull_request.head.sha || github.sha }},mode=max
@@ -191,7 +252,11 @@ jobs:
 
   build-backend-image:
     needs: changes
-    if: needs.changes.outputs.playwright == 'true'
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    if: >-
+      needs.changes.outputs.playwright == 'true' ||
+      needs.changes.outputs.airgap == 'true'
     runs-on:
       [
         runs-on,
@@ -201,10 +266,10 @@ jobs:
       ]
     timeout-minutes: 15
     steps:
-      - uses: runs-on/action@d141ef83eb66d096ce8afc767e09115a65c63b60
+      - uses: runs-on/action@4e5f72399b6b17f2e79c511c1b38a315a64d22dc
 
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -223,7 +288,7 @@ jobs:
           echo "cache-suffix=${CACHE_SUFFIX}" >> $GITHUB_OUTPUT
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # ratchet:docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # ratchet:docker/setup-buildx-action@v4
 
       - name: Log in to ECR pull-through cache
         uses: ./.github/actions/login-ecr-pullthrough-cache
@@ -231,19 +296,30 @@ jobs:
           ecr-registry: ${{ vars.ECR_REGISTRY }}
 
       - name: Build and push Backend Docker image
-        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
         with:
           context: ./backend
           file: ./backend/Dockerfile
+          # The production image; the Dockerfile's default (last) stage is the dev variant.
+          target: runtime
           platforms: linux/arm64
           tags: ${{ env.RUNS_ON_ECR_CACHE }}:playwright-test-backend-${{ github.run_id }}
+          # Reproducible builds would otherwise retag one digest every run and hit ECR's 1000-tags-per-image cap.
+          labels: ci.run-id=${{ github.run_id }}
           push: true
+          # Attestations attach as ECR referrers to the image digest, which is
+          # stable across runs and caps out at 100 per subject.
+          provenance: false
+          sbom: false
           build-args: |
             BASE_IMAGE_REGISTRY=${{ env.BASE_IMAGE_REGISTRY }}
+          # Any pull_request job can push to the RunsOn ECR cache, so only fork PR runs,
+          # which get no secrets, import it. Other runs import only the published image.
           cache-from: |
-            type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:backend-cache-${{ github.event.pull_request.head.sha || github.sha }}
-            type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:backend-cache-${{ steps.format-branch.outputs.cache-suffix }}
-            type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:backend-cache
+            ${{ github.event.pull_request.head.repo.fork && format('type=registry,ref={0}:backend-cache-{1}', env.RUNS_ON_ECR_CACHE, github.event.pull_request.head.sha) || '' }}
+            ${{ github.event.pull_request.head.repo.fork && format('type=registry,ref={0}:backend-cache-{1}', env.RUNS_ON_ECR_CACHE, steps.format-branch.outputs.cache-suffix) || '' }}
+            ${{ github.event.pull_request.head.repo.fork && format('type=registry,ref={0}:backend-cache', env.RUNS_ON_ECR_CACHE) || '' }}
             type=registry,ref=${{ env.BASE_IMAGE_REGISTRY }}/onyxdotapp/onyx-backend:latest
           cache-to: |
             type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:backend-cache-${{ github.event.pull_request.head.sha || github.sha }},mode=max
@@ -253,7 +329,11 @@ jobs:
 
   build-model-server-image:
     needs: changes
-    if: needs.changes.outputs.playwright == 'true'
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    if: >-
+      needs.changes.outputs.playwright == 'true' ||
+      needs.changes.outputs.airgap == 'true'
     runs-on:
       [
         runs-on,
@@ -263,55 +343,156 @@ jobs:
       ]
     timeout-minutes: 10
     steps:
-      - uses: runs-on/action@d141ef83eb66d096ce8afc767e09115a65c63b60
+      - uses: runs-on/action@4e5f72399b6b17f2e79c511c1b38a315a64d22dc
 
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
         with:
           persist-credentials: false
 
-      - name: Format branch name for cache
-        id: format-branch
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          if [ -n "${PR_NUMBER}" ]; then
-            CACHE_SUFFIX="${PR_NUMBER}"
-          else
-            # shellcheck disable=SC2001
-            CACHE_SUFFIX=$(echo "${REF_NAME}" | sed 's/[^A-Za-z0-9._-]/-/g')
-          fi
-          echo "cache-suffix=${CACHE_SUFFIX}" >> $GITHUB_OUTPUT
+      - name: Build model server image
+        id: build
+        uses: ./.github/actions/build-model-server-image
+        with:
+          runs-on-ecr-cache: ${{ env.RUNS_ON_ECR_CACHE }}
+          ref-name: ${{ github.ref_name }}
+          pr-number: ${{ github.event.pull_request.number }}
+          github-sha: ${{ github.event.pull_request.head.sha || github.sha }}
+          run-id: ${{ github.run_id }}
+          tag-prefix: playwright-test-model-server
+          platforms: linux/arm64
+          ecr-registry: ${{ vars.ECR_REGISTRY }}
+          docker-username: ${{ secrets.DOCKER_USERNAME }}
+          docker-token: ${{ secrets.DOCKER_TOKEN }}
+          # A PR test image does not ship; build on the public bases if dhi.io is down.
+          dhi-required: "false"
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # ratchet:docker/setup-buildx-action@v4
+  airgap-health:
+    needs: [changes, build-backend-image, build-model-server-image]
+    if: needs.changes.outputs.airgap == 'true'
+    runs-on:
+      [
+        runs-on,
+        runner=4cpu-linux-arm64,
+        "run-id=${{ github.run_id }}-airgap-health",
+        "extras=ecr-cache",
+      ]
+    timeout-minutes: 20
+    environment: ci-protected
+    steps:
+      - uses: runs-on/action@4e5f72399b6b17f2e79c511c1b38a315a64d22dc
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set deployment images
+        env:
+          BACKEND_IMAGE: ${{ env.RUNS_ON_ECR_CACHE }}@${{ needs.build-backend-image.outputs.digest }}
+          MODEL_SERVER_IMAGE: ${{ env.RUNS_ON_ECR_CACHE }}@${{ needs.build-model-server-image.outputs.digest }}
+        run: |
+          echo "ONYX_BACKEND_IMAGE=${BACKEND_IMAGE}" >> "${GITHUB_ENV}"
+          echo "ONYX_MODEL_SERVER_IMAGE=${MODEL_SERVER_IMAGE}" >> "${GITHUB_ENV}"
 
       - name: Log in to ECR pull-through cache
         uses: ./.github/actions/login-ecr-pullthrough-cache
         with:
           ecr-registry: ${{ vars.ECR_REGISTRY }}
 
-      - name: Build and push Model Server Docker image
-        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf
+      - name: Pull deployment images
+        working-directory: deployment/docker_compose
+        run: |
+          docker pull "${ONYX_BACKEND_IMAGE}"
+          docker pull "${ONYX_MODEL_SERVER_IMAGE}"
+          docker compose -f docker-compose.yml pull relational_db opensearch cache object-store minio
+
+      - name: Verify deployment without external network
+        working-directory: deployment/docker_compose
+        env:
+          S3_ENDPOINT_URL: http://object-store:8333
+          S3_LEGACY_ENDPOINT_URL: http://minio:9000
+        run: |
+          compose=(
+            docker compose
+            -p onyx-airgap
+            --profile s3-filestore
+            -f docker-compose.yml
+            -f docker-compose.airgap-test.yml
+          )
+          api_server_is_healthy() {
+            local container_id
+            container_id="$("${compose[@]}" ps -q api_server)"
+            [[ -n "${container_id}" ]] &&
+              [[ "$(docker inspect --format '{{.State.Health.Status}}' "${container_id}")" == "healthy" ]]
+          }
+          default_model_embeddings_are_finite() {
+            local container_id
+            container_id="$("${compose[@]}" ps -q api_server)"
+            [[ -n "${container_id}" ]] &&
+              docker exec -i "${container_id}" python - \
+                < ../../backend/tests/airgap/test_default_model_server_embeddings_are_finite.py
+          }
+          if ! "${compose[@]}" up -d --no-build --wait --wait-timeout 180 \
+            api_server inference_model_server object-store ||
+            ! api_server_is_healthy ||
+            ! default_model_embeddings_are_finite; then
+            "${compose[@]}" logs --no-color > "${RUNNER_TEMP}/airgap.log"
+            exit 1
+          fi
+          "${compose[@]}" logs --no-color > "${RUNNER_TEMP}/airgap.log"
+          "${compose[@]}" down -v
+
+      - name: Verify deployment with untrusted Hugging Face TLS
+        working-directory: deployment/docker_compose
+        env:
+          AIRGAP_HF_ENDPOINT: https://tls_failure:4443
+          S3_ENDPOINT_URL: http://object-store:8333
+          S3_LEGACY_ENDPOINT_URL: http://minio:9000
+        run: |
+          compose=(
+            docker compose
+            -p onyx-airgap-tls
+            --profile s3-filestore
+            -f docker-compose.yml
+            -f docker-compose.airgap-test.yml
+            -f docker-compose.airgap-tls-test.yml
+          )
+          api_server_is_healthy() {
+            local container_id
+            container_id="$("${compose[@]}" ps -q api_server)"
+            [[ -n "${container_id}" ]] &&
+              [[ "$(docker inspect --format '{{.State.Health.Status}}' "${container_id}")" == "healthy" ]]
+          }
+          if ! "${compose[@]}" up -d --no-build --wait --wait-timeout 180 \
+            api_server inference_model_server object-store ||
+            ! api_server_is_healthy; then
+            "${compose[@]}" logs --no-color > "${RUNNER_TEMP}/airgap-tls.log"
+            exit 1
+          fi
+          "${compose[@]}" logs --no-color > "${RUNNER_TEMP}/airgap-tls.log"
+          "${compose[@]}" down -v
+
+      - name: Stop deployments
+        if: always()
+        working-directory: deployment/docker_compose
+        run: |
+          docker compose -p onyx-airgap \
+            -f docker-compose.yml \
+            -f docker-compose.airgap-test.yml \
+            down -v || true
+          docker compose -p onyx-airgap-tls \
+            -f docker-compose.yml \
+            -f docker-compose.airgap-test.yml \
+            -f docker-compose.airgap-tls-test.yml \
+            down -v || true
+
+      - name: Upload deployment logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          context: ./backend
-          file: ./backend/Dockerfile.model_server
-          platforms: linux/arm64
-          tags: ${{ env.RUNS_ON_ECR_CACHE }}:playwright-test-model-server-${{ github.run_id }}
-          push: true
-          build-args: |
-            BASE_IMAGE_REGISTRY=${{ env.BASE_IMAGE_REGISTRY }}
-          cache-from: |
-            type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:model-server-cache-${{ github.event.pull_request.head.sha || github.sha }}
-            type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:model-server-cache-${{ steps.format-branch.outputs.cache-suffix }}
-            type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:model-server-cache
-            type=registry,ref=${{ env.BASE_IMAGE_REGISTRY }}/onyxdotapp/onyx-model-server:latest
-          cache-to: |
-            type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:model-server-cache-${{ github.event.pull_request.head.sha || github.sha }},mode=max
-            type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:model-server-cache-${{ steps.format-branch.outputs.cache-suffix }},mode=max
-            type=registry,ref=${{ env.RUNS_ON_ECR_CACHE }}:model-server-cache,mode=max
-          no-cache: ${{ vars.DOCKER_NO_CACHE == 'true' }}
+          name: airgap-deployment-logs
+          path: |
+            ${{ runner.temp }}/airgap.log
+            ${{ runner.temp }}/airgap-tls.log
 
   playwright-tests:
     needs: [build-web-image, build-backend-image, build-model-server-image]
@@ -346,10 +527,10 @@ jobs:
             shard: 1
             shards: 1
     steps:
-      - uses: runs-on/action@d141ef83eb66d096ce8afc767e09115a65c63b60
+      - uses: runs-on/action@4e5f72399b6b17f2e79c511c1b38a315a64d22dc
 
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -382,17 +563,18 @@ jobs:
 
       - name: Create .env file for Docker Compose
         env:
-          OPENAI_API_KEY_VALUE: ${{ env.OPENAI_API_KEY }}
           EXA_API_KEY_VALUE: ${{ env.EXA_API_KEY }}
           ECR_CACHE: ${{ env.RUNS_ON_ECR_CACHE }}
-          RUN_ID: ${{ github.run_id }}
+          MODEL_SERVER_DIGEST: ${{ needs.build-model-server-image.outputs.digest }}
+          BACKEND_DIGEST: ${{ needs.build-backend-image.outputs.digest }}
+          WEB_DIGEST: ${{ needs.build-web-image.outputs.digest }}
         run: |
           cat <<EOF > deployment/docker_compose/.env
           COMPOSE_PROFILES=s3-filestore
-          ENABLE_PAID_ENTERPRISE_EDITION_FEATURES=true
+          S3_ENDPOINT_URL=http://object-store:8333
+          S3_LEGACY_ENDPOINT_URL=http://minio:9000
           AUTH_TYPE=basic
           INTEGRATION_TESTS_MODE=true
-          GEN_AI_API_KEY=${OPENAI_API_KEY_VALUE}
           EXA_API_KEY=${EXA_API_KEY_VALUE}
           REQUIRE_EMAIL_VERIFICATION=false
           DISABLE_TELEMETRY=true
@@ -400,9 +582,9 @@ jobs:
           # host-gateway address); opt in so the SSRF guard allows it. Cloud-
           # metadata/link-local stays blocked regardless.
           MCP_SERVER_ALLOW_PRIVATE_NETWORK=true
-          ONYX_BACKEND_IMAGE=${ECR_CACHE}:playwright-test-backend-${RUN_ID}
-          ONYX_MODEL_SERVER_IMAGE=${ECR_CACHE}:playwright-test-model-server-${RUN_ID}
-          ONYX_WEB_SERVER_IMAGE=${ECR_CACHE}:playwright-test-web-${RUN_ID}
+          ONYX_BACKEND_IMAGE=${ECR_CACHE}@${BACKEND_DIGEST}
+          ONYX_MODEL_SERVER_IMAGE=${ECR_CACHE}@${MODEL_SERVER_DIGEST}
+          ONYX_WEB_SERVER_IMAGE=${ECR_CACHE}@${WEB_DIGEST}
           EOF
 
       - name: Log in to ECR pull-through cache
@@ -422,8 +604,8 @@ jobs:
           fi
 
       # The main suite always runs the OAuth spec against the self-hosted mock
-      # OIDC IdP — deterministic, fork-safe, and the gate for every PR +
-      # merge_group. The real Okta org is validated separately by the
+      # OIDC IdP — deterministic, fork-safe, and the gate for every PR.
+      # The real Okta org is validated separately by the
       # playwright-tests-oauth-okta job. Written to $GITHUB_ENV (not the
       # workflow-level env:) so that job can set its own values without a
       # workflow-level definition clobbering them. getMcpOAuthConfig() requires
@@ -442,7 +624,7 @@ jobs:
       - name: Start Docker containers
         run: |
           cd deployment/docker_compose
-          docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.mcp-oauth-test.yml -f docker-compose.mcp-api-key-test.yml -f docker-compose.mcp-per-user-key-test.yml up -d --wait --wait-timeout 300
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.mcp-oauth-test.yml -f docker-compose.mcp-api-key-test.yml -f docker-compose.mcp-per-user-key-test.yml -f docker-compose.mock-llm-test.yml up -d --wait --wait-timeout 300
         id: start_docker
 
       - name: Seed dev license
@@ -489,7 +671,7 @@ jobs:
           cd deployment/docker_compose
           # Pass the same -f overrides as `up` so the mock MCP/IdP services
           # (defined only in the override files) are included in the logs.
-          docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.mcp-oauth-test.yml -f docker-compose.mcp-api-key-test.yml -f docker-compose.mcp-per-user-key-test.yml logs > docker-compose.log
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.mcp-oauth-test.yml -f docker-compose.mcp-api-key-test.yml -f docker-compose.mcp-per-user-key-test.yml -f docker-compose.mock-llm-test.yml logs > docker-compose.log
           mv docker-compose.log ${WORKSPACE}/docker-compose.log
 
       - name: Upload logs
@@ -501,16 +683,16 @@ jobs:
 
   # Validates the MCP OAuth spec against the REAL Okta org (the mock IdP run in
   # playwright-tests is a deterministic stand-in). Runs only when OAuth-relevant
-  # paths change AND the secrets are reachable: always on merge_group, and on
-  # same-repo PRs (forks can't read secrets, so they rely on the mock-IdP run).
+  # paths change on same-repo PRs (forks can't read secrets, so they rely on the
+  # mock-IdP run), and on every push to main.
   # Gating: this job's result is REQUIRED on pull_request and INFORMATIONAL on
-  # merge_group — see the playwright-required job.
+  # push — see the playwright-required job.
   playwright-tests-oauth-okta:
     needs: [changes, build-web-image, build-backend-image, build-model-server-image]
     if: >-
       needs.changes.outputs.playwright == 'true' &&
       needs.changes.outputs.mcp_oauth == 'true' && (
-        github.event_name == 'merge_group' || (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') || (
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository
         )
@@ -527,10 +709,10 @@ jobs:
       - volume=50gb
     timeout-minutes: 15
     steps:
-      - uses: runs-on/action@d141ef83eb66d096ce8afc767e09115a65c63b60
+      - uses: runs-on/action@4e5f72399b6b17f2e79c511c1b38a315a64d22dc
 
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -563,17 +745,18 @@ jobs:
 
       - name: Create .env file for Docker Compose
         env:
-          OPENAI_API_KEY_VALUE: ${{ env.OPENAI_API_KEY }}
           EXA_API_KEY_VALUE: ${{ env.EXA_API_KEY }}
           ECR_CACHE: ${{ env.RUNS_ON_ECR_CACHE }}
-          RUN_ID: ${{ github.run_id }}
+          MODEL_SERVER_DIGEST: ${{ needs.build-model-server-image.outputs.digest }}
+          BACKEND_DIGEST: ${{ needs.build-backend-image.outputs.digest }}
+          WEB_DIGEST: ${{ needs.build-web-image.outputs.digest }}
         run: |
           cat <<EOF > deployment/docker_compose/.env
           COMPOSE_PROFILES=s3-filestore
-          ENABLE_PAID_ENTERPRISE_EDITION_FEATURES=true
+          S3_ENDPOINT_URL=http://object-store:8333
+          S3_LEGACY_ENDPOINT_URL=http://minio:9000
           AUTH_TYPE=basic
           INTEGRATION_TESTS_MODE=true
-          GEN_AI_API_KEY=${OPENAI_API_KEY_VALUE}
           EXA_API_KEY=${EXA_API_KEY_VALUE}
           REQUIRE_EMAIL_VERIFICATION=false
           DISABLE_TELEMETRY=true
@@ -581,9 +764,9 @@ jobs:
           # host-gateway address); opt in so the SSRF guard allows it. Cloud-
           # metadata/link-local stays blocked regardless.
           MCP_SERVER_ALLOW_PRIVATE_NETWORK=true
-          ONYX_BACKEND_IMAGE=${ECR_CACHE}:playwright-test-backend-${RUN_ID}
-          ONYX_MODEL_SERVER_IMAGE=${ECR_CACHE}:playwright-test-model-server-${RUN_ID}
-          ONYX_WEB_SERVER_IMAGE=${ECR_CACHE}:playwright-test-web-${RUN_ID}
+          ONYX_BACKEND_IMAGE=${ECR_CACHE}@${BACKEND_DIGEST}
+          ONYX_MODEL_SERVER_IMAGE=${ECR_CACHE}@${MODEL_SERVER_DIGEST}
+          ONYX_WEB_SERVER_IMAGE=${ECR_CACHE}@${WEB_DIGEST}
           EOF
 
       - name: Log in to ECR pull-through cache
@@ -629,7 +812,7 @@ jobs:
       - name: Start Docker containers
         run: |
           cd deployment/docker_compose
-          docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.mcp-oauth-test.yml -f docker-compose.mcp-api-key-test.yml -f docker-compose.mcp-per-user-key-test.yml up -d --wait --wait-timeout 300
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.mcp-oauth-test.yml -f docker-compose.mcp-api-key-test.yml -f docker-compose.mcp-per-user-key-test.yml -f docker-compose.mock-llm-test.yml up -d --wait --wait-timeout 300
         id: start_docker
 
       - name: Seed dev license
@@ -662,7 +845,7 @@ jobs:
           WORKSPACE: ${{ github.workspace }}
         run: |
           cd deployment/docker_compose
-          docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.mcp-oauth-test.yml -f docker-compose.mcp-api-key-test.yml -f docker-compose.mcp-per-user-key-test.yml logs > docker-compose.log
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml -f docker-compose.mcp-oauth-test.yml -f docker-compose.mcp-api-key-test.yml -f docker-compose.mcp-per-user-key-test.yml -f docker-compose.mock-llm-test.yml logs > docker-compose.log
           mv docker-compose.log ${WORKSPACE}/docker-compose.log
 
       - name: Upload logs
@@ -685,10 +868,10 @@ jobs:
       - "extras=ecr-cache"
     timeout-minutes: 10
     steps:
-      - uses: runs-on/action@d141ef83eb66d096ce8afc767e09115a65c63b60
+      - uses: runs-on/action@4e5f72399b6b17f2e79c511c1b38a315a64d22dc
 
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -721,24 +904,21 @@ jobs:
 
       - name: Create .env file for Docker Compose
         env:
-          OPENAI_API_KEY_VALUE: ${{ env.OPENAI_API_KEY }}
           ECR_CACHE: ${{ env.RUNS_ON_ECR_CACHE }}
-          RUN_ID: ${{ github.run_id }}
+          BACKEND_DIGEST: ${{ needs.build-backend-image.outputs.digest }}
+          WEB_DIGEST: ${{ needs.build-web-image.outputs.digest }}
         run: |
           cat <<EOF > deployment/docker_compose/.env
-          ENABLE_PAID_ENTERPRISE_EDITION_FEATURES=true
           AUTH_TYPE=basic
           INTEGRATION_TESTS_MODE=true
-          GEN_AI_API_KEY=${OPENAI_API_KEY_VALUE}
-          MOCK_LLM_RESPONSE=true
           REQUIRE_EMAIL_VERIFICATION=false
           DISABLE_TELEMETRY=true
           # MCP E2E tests register mock servers on host.docker.internal (a private
           # host-gateway address); opt in so the SSRF guard allows it. Cloud-
           # metadata/link-local stays blocked regardless.
           MCP_SERVER_ALLOW_PRIVATE_NETWORK=true
-          ONYX_BACKEND_IMAGE=${ECR_CACHE}:playwright-test-backend-${RUN_ID}
-          ONYX_WEB_SERVER_IMAGE=${ECR_CACHE}:playwright-test-web-${RUN_ID}
+          ONYX_BACKEND_IMAGE=${ECR_CACHE}@${BACKEND_DIGEST}
+          ONYX_WEB_SERVER_IMAGE=${ECR_CACHE}@${WEB_DIGEST}
           EOF
 
       - name: Log in to ECR pull-through cache
@@ -749,7 +929,7 @@ jobs:
       - name: Start Docker containers (lite)
         run: |
           cd deployment/docker_compose
-          docker compose -f docker-compose.yml -f docker-compose.onyx-lite.yml -f docker-compose.dev.yml up -d --wait
+          docker compose -f docker-compose.yml -f docker-compose.onyx-lite.yml -f docker-compose.dev.yml -f docker-compose.mock-llm-test.yml up -d --wait
         id: start_docker
 
       - name: Seed dev license
@@ -774,7 +954,7 @@ jobs:
           WORKSPACE: ${{ github.workspace }}
         run: |
           cd deployment/docker_compose
-          docker compose logs > docker-compose.log
+          docker compose -f docker-compose.yml -f docker-compose.onyx-lite.yml -f docker-compose.dev.yml -f docker-compose.mock-llm-test.yml logs > docker-compose.log
           mv docker-compose.log ${WORKSPACE}/docker-compose.log
 
       - name: Upload logs
@@ -811,10 +991,10 @@ jobs:
       matrix:
         project: [admin, exclusive]
     steps:
-      - uses: runs-on/action@d141ef83eb66d096ce8afc767e09115a65c63b60
+      - uses: runs-on/action@4e5f72399b6b17f2e79c511c1b38a315a64d22dc
 
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -846,32 +1026,41 @@ jobs:
           fi
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c
         with:
           role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
           aws-region: us-east-2
 
       - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # ratchet:astral-sh/setup-uv@v8.2.0
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # ratchet:astral-sh/setup-uv@v10.0.1
         with:
           enable-cache: false
           version: "0.11.25"
+
+      - name: Install ods from uv.lock
+        run: uv sync --frozen --no-install-project --only-group ods
 
       - name: Determine baseline revision
         id: baseline-rev
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
-          MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
           GH_REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "${EVENT_NAME}" = "pull_request" ]; then
-            # PRs compare against the base branch (e.g. main, release/2.5)
-            echo "rev=${BASE_REF}" >> "$GITHUB_OUTPUT"
-          elif [ "${EVENT_NAME}" = "merge_group" ]; then
-            # Merge queue compares against the target branch (e.g. refs/heads/main -> main)
-            echo "rev=${MERGE_GROUP_BASE_REF#refs/heads/}" >> "$GITHUB_OUTPUT"
+            # PRs compare against the base branch (e.g. main, release/2.5).
+            # Baselines are only written from main/release/*, so a PR into any
+            # other branch (a stacked PR) falls back to main.
+            case "${BASE_REF}" in
+              main|release/*)
+                echo "rev=${BASE_REF}" >> "$GITHUB_OUTPUT"
+                ;;
+              *)
+                echo "No baseline for base branch '${BASE_REF}'; comparing against main"
+                echo "rev=main" >> "$GITHUB_OUTPUT"
+                ;;
+            esac
           elif [[ "${GH_REF}" == refs/tags/* ]]; then
             # Tag builds compare against the tag name
             echo "rev=${REF_NAME}" >> "$GITHUB_OUTPUT"
@@ -887,11 +1076,11 @@ jobs:
           PLAYWRIGHT_S3_BUCKET: ${{ env.PLAYWRIGHT_S3_BUCKET }}
           BASELINE_REV: ${{ steps.baseline-rev.outputs.rev }}
         run: |
-          uv run --no-sync --with onyx-devtools ods screenshot-diff compare \
+          uv run --no-sync ods screenshot-diff compare \
             --project "${PROJECT}" \
             --rev "${BASELINE_REV}"
 
-      # PR-only: PR_NUMBER is empty on push/merge_group events, which would write
+      # PR-only: PR_NUMBER is empty on push events, which would write
       # the report under a junk `reports/pr-/...` key. Baselines (updated below)
       # are the meaningful artifact on those events, not this PR-scoped report.
       - name: Upload visual diff report to S3
@@ -944,13 +1133,7 @@ jobs:
           needs.playwright-tests.result == 'success' && (
             github.ref == 'refs/heads/main' ||
             startsWith(github.ref, 'refs/heads/release/') ||
-            startsWith(github.ref, 'refs/tags/v') ||
-            (
-              github.event_name == 'merge_group' && (
-                github.event.merge_group.base_ref == 'refs/heads/main' ||
-                startsWith(github.event.merge_group.base_ref, 'refs/heads/release/')
-              )
-            )
+            startsWith(github.ref, 'refs/tags/v')
           )
         env:
           PROJECT: ${{ matrix.project }}
@@ -958,7 +1141,7 @@ jobs:
           BASELINE_REV: ${{ steps.baseline-rev.outputs.rev }}
         run: |
           if [ -d "web/output/screenshots/" ] && [ "$(ls -A web/output/screenshots/)" ]; then
-            uv run --no-sync --with onyx-devtools ods screenshot-diff upload-baselines \
+            uv run --no-sync ods screenshot-diff upload-baselines \
               --project "${PROJECT}" \
               --rev "${BASELINE_REV}" \
               --delete
@@ -1068,14 +1251,25 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 5
     needs:
-      [changes, playwright-tests, playwright-tests-lite, playwright-tests-oauth-okta]
+      [
+        changes,
+        airgap-health,
+        playwright-tests,
+        playwright-tests-lite,
+        playwright-tests-oauth-okta,
+      ]
     if: ${{ always() }}
+    # Writes the tested-base commit status in the last step.
+    permissions:
+      statuses: write
     steps:
       - name: Check job status
         env:
           EVENT_NAME: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_AIRGAP: ${{ needs.changes.outputs.airgap }}
           RUN_TESTS: ${{ needs.changes.outputs.playwright }}
+          AIRGAP_RESULT: ${{ needs.airgap-health.result }}
           TESTS_RESULT: ${{ needs.playwright-tests.result }}
           LITE_RESULT: ${{ needs.playwright-tests-lite.result }}
           OKTA_RESULT: ${{ needs.playwright-tests-oauth-okta.result }}
@@ -1088,6 +1282,10 @@ jobs:
             echo "changes job did not succeed (result: ${CHANGES_RESULT})"
             exit 1
           fi
+          if [ "${RUN_AIRGAP}" = "true" ] && [ "${AIRGAP_RESULT}" != "success" ]; then
+            echo "Airgap deployment result: ${AIRGAP_RESULT}"
+            exit 1
+          fi
           if [ "${RUN_TESTS}" != "true" ]; then
             echo "No relevant paths changed — required check passes."
             exit 0
@@ -1097,12 +1295,35 @@ jobs:
             exit 1
           fi
           # The real-Okta OAuth job gates pull_request runs (blocks the PR), but
-          # is informational on merge_group so a flaky Okta run can't wedge the
-          # serialized merge queue. `skipped` means it wasn't applicable (no OAuth
-          # paths changed, or a fork PR) and is always acceptable.
+          # is informational on push to main, after the merge. `skipped` means it
+          # wasn't applicable (no OAuth paths changed, or a fork PR) and is always
+          # acceptable.
           if [ "${EVENT_NAME}" = "pull_request" ] && \
              [ "${OKTA_RESULT}" != "success" ] && [ "${OKTA_RESULT}" != "skipped" ]; then
             echo "Okta OAuth job result (required on PRs): ${OKTA_RESULT}"
             exit 1
           fi
           echo "All tests passed."
+      # Record which base tip this verdict used. merge-group.yml refuses to
+      # merge a PR whose verdict used a base that never landed in the target
+      # (see .github/actions/check-tested-base).
+      # Fork and Dependabot runs have a read-only token and cannot record.
+      - name: Record tested base
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.actor != 'dependabot[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          DESCRIPTION="${BASE_SHA} ${BASE_REF}"
+          gh api --method POST "repos/${REPO}/statuses/${HEAD_SHA}" \
+            -f state=success \
+            -f context=ci/tested-base/playwright \
+            -f description="${DESCRIPTION:0:140}" \
+            -f target_url="${RUN_URL}"

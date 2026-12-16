@@ -1,6 +1,15 @@
 import os
 from enum import Enum
 
+# In-sandbox paths shared by every backend implementation. Kept in sync with
+# the SESSIONS_ROOT constants the individual managers define (those exist
+# separately because the K8s manager emits exec scripts and the Docker
+# manager mounts via the named volume — both happen to land at the same
+# in-container path). The daemon's sandbox_daemon/snapshot.py also has its
+# own copy because it can't import from this package at runtime.
+BUN_CACHE_DIR = "/workspace/sessions/.bun-cache"
+BUN_IMAGE_CACHE_DIR = "/home/sandbox/.bun/install/cache"
+
 
 class SandboxBackend(str, Enum):
     KUBERNETES = "kubernetes"
@@ -20,6 +29,32 @@ if _env_sandbox_backend:
             f"image versions."
         )
 
+
+class SandboxRuntime(str, Enum):
+    """How sandboxes run on a Kubernetes backend. Mirrors Terraform `craft_sandbox_runtime`."""
+
+    POD = "pod"
+    # Opt-in. Adds relay-signed VM identity in the egress proxy and host-node
+    # key registration; pod sandboxes keep working beside it.
+    FIRECRACKER = "firecracker"
+
+
+SANDBOX_RUNTIME = SandboxRuntime.POD
+_env_sandbox_runtime = os.environ.get("SANDBOX_RUNTIME", "").strip()
+if _env_sandbox_runtime:
+    try:
+        SANDBOX_RUNTIME = SandboxRuntime(_env_sandbox_runtime.lower())
+    except ValueError:
+        raise ValueError(
+            f"Invalid SANDBOX_RUNTIME={_env_sandbox_runtime!r}. Valid values: "
+            f"{', '.join(r.value for r in SandboxRuntime)}."
+        )
+if (
+    SANDBOX_RUNTIME is SandboxRuntime.FIRECRACKER
+    and SANDBOX_BACKEND is not SandboxBackend.KUBERNETES
+):
+    raise ValueError("SANDBOX_RUNTIME=firecracker requires SANDBOX_BACKEND=kubernetes.")
+
 _disabled_tools_str = os.environ.get("OPENCODE_DISABLED_TOOLS", "question")
 OPENCODE_DISABLED_TOOLS: list[str] = [
     t.strip() for t in _disabled_tools_str.split(",") if t.strip()
@@ -29,15 +64,21 @@ OPENCODE_DISABLED_TOOLS: list[str] = [
 SANDBOX_IDLE_TIMEOUT_SECONDS = int(
     os.environ.get("SANDBOX_IDLE_TIMEOUT_SECONDS", "3600")
 )
-SANDBOX_MAX_CONCURRENT_PER_ORG = int(
-    os.environ.get("SANDBOX_MAX_CONCURRENT_PER_ORG", "10")
-)
 SANDBOX_APPROVAL_WAIT_TIMEOUT_SECONDS = int(
     os.environ.get("SANDBOX_APPROVAL_WAIT_TIMEOUT_SECONDS", "180")
 )
+# Margin a client-side wait must add over the approval window so a decision
+# landing at the wire never races the client's own timeout. Shared by the
+# AGENTS.md guidance and the inactivity-backstop default below.
+SANDBOX_APPROVAL_WAIT_MARGIN_SECONDS = 20
 SANDBOX_IDLE_CLEANUP_INTERVAL_SECONDS = int(
     os.environ.get("SANDBOX_IDLE_CLEANUP_INTERVAL_SECONDS", "60")
 )
+# Cleanup leaves runtime resources younger than this alone.
+SANDBOX_RESOURCE_GRACE_SECONDS = int(
+    os.environ.get("SANDBOX_RESOURCE_GRACE_SECONDS", str(15 * 60))
+)
+SANDBOX_HEARTBEAT_REFRESH_INTERVAL_SECONDS = 60
 
 SANDBOX_NEXTJS_PORT_START = int(os.environ.get("SANDBOX_NEXTJS_PORT_START", "3010"))
 SANDBOX_NEXTJS_PORT_END = int(os.environ.get("SANDBOX_NEXTJS_PORT_END", "3100"))
@@ -69,17 +110,15 @@ SANDBOX_SERVICE_ACCOUNT_NAME = os.environ.get("SANDBOX_SERVICE_ACCOUNT_NAME", "s
 
 ENABLE_CRAFT = os.environ.get("ENABLE_CRAFT", "false").lower() == "true"
 
+# Gates the built-in `browser` skill. Defaults on to match the sandbox image's
+# build-time ENABLE_BROWSER ARG (also on); a browserless sandbox build must set
+# this false too, else the skill is advertised without its runtime.
+ENABLE_BROWSER = os.environ.get("ENABLE_BROWSER", "true").lower() == "true"
+
 SANDBOX_PUSH_PRIVATE_KEY = os.environ.get("ONYX_SANDBOX_PUSH_PRIVATE_KEY", "")
 
 
-# Provider types Craft supports. The recommended models per type come from the
-# shared recommended-models config (served via /build/recommended-models).
-BUILD_MODE_ALLOWED_PROVIDER_TYPES = ["anthropic", "openai", "openrouter"]
-
-# apiKey sentinel for a supported provider the org hasn't configured. We register
-# every supported provider so a cross-provider override never hits "model not
-# found"; an unconfigured one fails closed instead (proxy 403 / upstream 401).
-BUILD_MODE_NOT_CONFIGURED_API_KEY = "onyx-provider-not-configured"
+ONYX_GATEWAY_PROVIDER_ID = "onyx"
 
 # Dev/debug-only: exposes an SSE endpoint that tails the sandbox pod's
 # opencode-serve container logs. Never enable in prod — the logs include LLM I/O
@@ -89,9 +128,9 @@ ENABLE_OPENCODE_DEBUGGING = (
     os.environ.get("ENABLE_OPENCODE_DEBUGGING", "false").lower() == "true"
 )
 
-# Must be set when SANDBOX_BACKEND=kubernetes (no default — varies per
-# deployment).
-SANDBOX_API_SERVER_URL = os.environ.get("SANDBOX_API_SERVER_URL", "")
+# Complete Onyx API base URL reachable from the sandbox, including any path
+# prefix. Must be set when SANDBOX_BACKEND=kubernetes.
+ONYX_SERVER_URL = os.environ.get("ONYX_SERVER_URL", "")
 
 # ==============================================================================
 # Sandbox egress proxy
@@ -101,10 +140,29 @@ SANDBOX_API_SERVER_URL = os.environ.get("SANDBOX_API_SERVER_URL", "")
 SANDBOX_PROXY_HOST = os.environ.get("SANDBOX_PROXY_HOST", "")
 SANDBOX_PROXY_PORT = int(os.environ.get("SANDBOX_PROXY_PORT", "8080"))
 
+SANDBOX_PROXY_LISTEN_HOST = os.environ.get(
+    "SANDBOX_PROXY_LISTEN_HOST",
+    "0.0.0.0",  # noqa: S104 — pod network listener
+)
+SANDBOX_PROXY_ALLOW_GLOBAL_CLIENTS = (
+    os.environ.get("SANDBOX_PROXY_ALLOW_GLOBAL_CLIENTS", "false").lower() == "true"
+)
+SANDBOX_PROXY_INTERNAL_CIDRS: str = os.environ.get("SANDBOX_PROXY_INTERNAL_CIDRS", "")
+
 SANDBOX_PROXY_LISTEN_PORT = int(os.environ.get("SANDBOX_PROXY_LISTEN_PORT", "8080"))
 # Env-tunable on Helm only; compose's healthcheck.test hardcodes 8081 (can't
 # read container env), so a compose change here desyncs the probe.
 SANDBOX_PROXY_HEALTHZ_PORT = int(os.environ.get("SANDBOX_PROXY_HEALTHZ_PORT", "8081"))
+
+# Optional additive CA bundle used by mitmproxy when it verifies HTTPS origins.
+# The Helm chart writes it into the proxy's writable confdir because the proxy
+# container intentionally runs non-root with a read-only root filesystem.
+# Other deployments can share the SSL_CERT_FILE bundle used by HTTPX OAuth calls.
+SANDBOX_PROXY_SSL_VERIFY_UPSTREAM_TRUSTED_CA = (
+    os.environ.get("SANDBOX_PROXY_SSL_VERIFY_UPSTREAM_TRUSTED_CA", "").strip()
+    or os.environ.get("SSL_CERT_FILE", "").strip()
+    or None
+)
 
 # The CA Secret lives here; the CA ConfigMap is projected into SANDBOX_NAMESPACE
 # so sandboxes can mount it (K8s does not allow cross-namespace ConfigMap
@@ -128,6 +186,23 @@ SANDBOX_PROXY_CA_VOLUME_NAME = "sandbox_proxy_ca"
 # opencode apiKey); the proxy overwrites the real value on the wire. Sandboxes
 # never see the raw values.
 SANDBOX_PROXY_INJECTED_PLACEHOLDER = "replaced_by_egress_proxy"
+
+# Header carrying the originating BuildSession id on opencode's in-process MCP
+# client requests. opencode-serve is one process for many sessions and uses the
+# untagged base proxy env, so the shell-env proxy tag can't ride MCP egress;
+# instead the per-session opencode.json stamps this header on each MCP server.
+# The egress proxy reads it to attribute the tool call to a session for approval,
+# then strips it so it never reaches the MCP origin.
+MCP_SESSION_TAG_HEADER = "X-Onyx-Mcp-Session"
+
+# Shared cluster credential the Firecracker host agent presents to register its
+# node signing key. Unset = registration is locked.
+SANDBOX_NODE_REGISTRATION_SECRET = (
+    os.environ.get("SANDBOX_NODE_REGISTRATION_SECRET", "").strip() or None
+)
+# How long a node's previous signing key keeps verifying after rotation.
+SANDBOX_NODE_SIGNING_KEY_ROTATION_OVERLAP_SECONDS = 300
+
 
 # ==============================================================================
 # Docker sandbox (SANDBOX_BACKEND=docker, self-hosted docker-compose)
@@ -157,10 +232,29 @@ SANDBOX_DOCKER_CPU_LIMIT = float(os.environ.get("SANDBOX_DOCKER_CPU_LIMIT", "1.0
 
 SSE_KEEPALIVE_INTERVAL = float(os.environ.get("SSE_KEEPALIVE_INTERVAL", "15.0"))
 
-# Wall-clock budget for one user-message turn against opencode-serve.
-SANDBOX_TURN_TIMEOUT_SECONDS = float(
-    os.environ.get("SANDBOX_TURN_TIMEOUT_SECONDS", "900.0")
+# Maximum time opencode-serve may go without emitting a turn event. Coarse
+# liveness backstop only: it must stay above every in-tool wait so it never
+# pre-empts a healthy long-running tool — opencode's bash tool defaults to
+# 180s, and a proxy-parked approval inside a tool call holds the stream
+# silent for the full approval window, hence the derivation. It exists to
+# catch stalls opencode does not bound itself (LLM-stream hangs, non-bash/MCP
+# tool hangs). The turn budget is the hard ceiling.
+OPENCODE_PROMPT_INACTIVITY_TIMEOUT_SECONDS = float(
+    os.environ.get(
+        "OPENCODE_PROMPT_INACTIVITY_TIMEOUT_SECONDS",
+        str(
+            SANDBOX_APPROVAL_WAIT_TIMEOUT_SECONDS + SANDBOX_APPROVAL_WAIT_MARGIN_SECONDS
+        ),
+    )
 )
+
+# Per-turn deadline stamp for the turn-budget plugin; name is an internal
+# contract with turn-budget.ts.
+TURN_BUDGET_FILE_NAME = ".onyx-turn-budget.json"
+
+# Prompt-slot lock lease; renewed on every sandbox event/keepalive, so a dead
+# holder strands the slot for at most this long.
+PROMPT_SLOT_LEASE_SECONDS = float(os.environ.get("PROMPT_SLOT_LEASE_SECONDS", "120.0"))
 
 # Match against the EXPOSE directive in the sandbox Dockerfile.
 OPENCODE_SERVE_PORT = int(os.environ.get("OPENCODE_SERVE_PORT", "4096"))
@@ -178,23 +272,23 @@ OPENCODE_SERVER_USERNAME = "opencode"
 OPENCODE_SERVE_CONNECT_TIMEOUT = float(
     os.environ.get("OPENCODE_SERVE_CONNECT_TIMEOUT", "5.0")
 )
+# Ordinary requests default to 30 seconds. Session initialization gets 90 seconds
+# because session lookup and creation can initialize a cold directory.
+# Stop uses a short request while it holds the interactive admission lock.
+OPENCODE_SERVE_ABORT_TIMEOUT = 2.0
+
 OPENCODE_SERVE_REQUEST_TIMEOUT = float(
     os.environ.get("OPENCODE_SERVE_REQUEST_TIMEOUT", "30.0")
 )
-# Idle timeout for /event SSE. The reader reconnects (with backoff) if the
-# stream is silent for this long.
+OPENCODE_SERVE_SESSION_INIT_TIMEOUT = 90.0
+# Idle timeout for the raw /event SSE connection to opencode-serve. The
+# reader reconnects (with backoff) if no bytes arrive for this long. Its
+# floor is opencode-serve's own emission cadence on /event — NOT our
+# downstream UI keepalive, which is synthesized after the bus and never
+# reaches this connection.
 OPENCODE_SERVE_EVENT_READ_TIMEOUT = float(
     os.environ.get("OPENCODE_SERVE_EVENT_READ_TIMEOUT", "60.0")
 )
-
-# ==============================================================================
-# Rate limiting
-# ==============================================================================
-
-# Messages per week. Free users always get 5 messages total (not configurable).
-# Per-user overrides are managed via the PostHog feature flag
-# "craft-has-usage-limits".
-CRAFT_PAID_USER_RATE_LIMIT = int(os.environ.get("CRAFT_PAID_USER_RATE_LIMIT", "25"))
 
 # ==============================================================================
 # User Library (user-uploaded raw files: xlsx, pptx, docx, etc.)

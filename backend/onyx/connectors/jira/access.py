@@ -5,15 +5,16 @@ Permissioning / AccessControl logic for JIRA Projects + Issues.
 from collections.abc import Callable
 from typing import cast
 
-from jira import JIRA
-
 from onyx.access.models import ExternalAccess
-from onyx.utils.variable_functionality import fetch_versioned_implementation
-from onyx.utils.variable_functionality import global_version
+from onyx.connectors.jira.source_operations import JiraSourceOperations
+from onyx.utils.variable_functionality import (
+    fetch_versioned_implementation,
+    global_version,
+)
 
 
 def get_project_permissions(
-    jira_client: JIRA,
+    source_operations: JiraSourceOperations,
     jira_project: str,
     add_prefix: bool = False,
 ) -> ExternalAccess | None:
@@ -22,7 +23,7 @@ def get_project_permissions(
     This functionality requires Enterprise Edition.
 
     Args:
-        jira_client: The JIRA client instance.
+        source_operations: The Jira gateway.
         jira_project: The JIRA project string.
         add_prefix: When True, prefix group IDs with source type (for indexing path).
                    When False (default), leave unprefixed (for permission sync path
@@ -38,7 +39,7 @@ def get_project_permissions(
 
     ee_get_project_permissions = cast(
         Callable[
-            [JIRA, str, bool],
+            [JiraSourceOperations, str, bool],
             ExternalAccess | None,
         ],
         fetch_versioned_implementation(
@@ -47,7 +48,7 @@ def get_project_permissions(
     )
 
     return ee_get_project_permissions(
-        jira_client,
+        source_operations,
         jira_project,
         add_prefix,
     )

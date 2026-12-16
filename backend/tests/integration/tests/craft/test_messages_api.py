@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from uuid import UUID
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from tests.integration.common_utils.constants import API_SERVER_URL
 from tests.integration.common_utils.http_client import client
@@ -91,7 +90,7 @@ def test_send_message_404_for_other_users_session(
     assert response.status_code == 404
 
 
-def test_turn_events_requires_active_turn(
+def test_turn_events_rejects_unknown_turn(
     shared_session: SharedSession,
 ) -> None:
     owner, session_id = shared_session
@@ -103,4 +102,4 @@ def test_turn_events_requires_active_turn(
     )
 
     assert response.status_code == 409
-    assert response.json()["detail"] == "Interactive turn is not running"
+    assert response.json()["detail"] == "Interactive turn is unavailable"

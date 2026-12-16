@@ -1,99 +1,120 @@
-"""DB operations for custom (admin-uploaded) skills.
+"""DB operations for skill rows.
 
-Access model:
-- Admin reads: see every row. Disabled skills stay visible so admins can
-  re-enable them.
-- User reads: filter `enabled = True` (except the user's own personal skills,
-  which stay listed while disabled so the owner can re-enable them), plus
-  `is_public` OR the user is in a group that has been granted access OR the
-  skill is the user's own personal skill (custom, non-public, zero group
-  grants, authored by the user).
+Management authorization:
+- `VIEW` includes associated custom rows but excludes associated built-in
+  provider rows, applies normal ownership and sharing visibility, and lets
+  admins view all remaining skills.
+- `EDIT` is the skill mutation policy. It excludes built-in rows and only
+  returns custom rows the user can modify.
+
+Runtime selection is deliberately separate from authorization. It applies
+visibility without an admin bypass, user enablement for custom skills, app
+readiness for associated skills, validity, and built-in availability.
 
 Delete is a hard delete — `delete_skill` removes the row and returns its
 `bundle_file_id` so the caller can drop the blob from the file store
 immediately (skills sync via S3-backed bundles, so blob retention isn't
 needed).
 
-These helpers never commit — callers control the transaction boundary so a
-multi-step admin flow (e.g. create row + replace grants) can roll back atomically.
+Mutation helpers do not commit unless their docstring explicitly says otherwise.
+Callers normally control the transaction boundary so multi-step operations can
+roll back atomically.
 """
 
-import hashlib
-import struct
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from enum import Enum
+from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import and_
-from sqlalchemy import ColumnElement
-from sqlalchemy import delete
-from sqlalchemy import func
-from sqlalchemy import or_
-from sqlalchemy import Select
-from sqlalchemy import select
-from sqlalchemy import text
+from sqlalchemy import (
+    ColumnElement,
+    Select,
+    and_,
+    delete,
+    exists,
+    or_,
+    select,
+    update,
+)
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
-from onyx.db.enums import SandboxStatus
-from onyx.db.external_app import is_user_authenticated_for_app
-from onyx.db.models import ExternalApp
-from onyx.db.models import ExternalAppUserCredential
-from onyx.db.models import Sandbox
-from onyx.db.models import Skill
-from onyx.db.models import Skill__UserGroup
-from onyx.db.models import User
-from onyx.db.models import User__UserGroup
-from onyx.db.utils import is_fk_violation
-from onyx.db.utils import is_unique_violation
-from onyx.db.utils import UNSET
-from onyx.db.utils import UnsetType
+from onyx.auth.permissions import has_global_permission, has_permission
+from onyx.auth.scoped_permissions import assert_within_scope
+from onyx.db.engine.sql_engine import get_session_with_current_tenant
+from onyx.db.enums import (
+    Permission,
+    PermissionAuthority,
+    SandboxStatus,
+    SkillInstallationPolicy,
+    SkillSharePermission,
+)
+from onyx.db.external_app import (
+    SkillExternalAppDependencyState,
+    get_skill_external_app_dependencies,
+)
+from onyx.db.models import (
+    ExternalApp__Skill,
+    Sandbox,
+    Skill,
+    Skill__User,
+    Skill__UserGroup,
+    User,
+    User__UserGroup,
+    UserSkillPreference,
+)
+from onyx.db.scoped_permissions import (
+    scoped_group_ids_subquery,
+    within_managed_scope_clause,
+)
+from onyx.db.user_group import assert_not_shared_with_default_group
+from onyx.db.utils import is_fk_violation, is_unique_violation
 from onyx.error_handling.error_codes import OnyxErrorCode
 from onyx.error_handling.exceptions import OnyxError
 from onyx.skills.built_in import BUILT_IN_SKILLS
-from onyx.utils.logger import setup_logger
-
-logger = setup_logger()
-
-SKILL_SLUG_UNIQUE_CONSTRAINT = "uq_skill_slug"
+from onyx.skills.ingest import IngestedBundle
 
 
-@dataclass(frozen=True, kw_only=True)
-class SkillPatch:
-    is_public: bool | UnsetType = UNSET
-    enabled: bool | UnsetType = UNSET
+class SkillManagementPolicy(str, Enum):
+    VIEW = "view"
+    EDIT = "edit"
 
 
-def _personal_skill_clause(user_id: UUID) -> ColumnElement[bool]:
-    """Predicate matching *user_id*'s personal skills: custom, non-public,
-    zero group grants, authored by the user. Shared by the visibility
-    filter and the sandbox-push fanout so the two can't drift."""
-    no_grants = ~(
-        select(Skill__UserGroup.skill_id)
-        .where(Skill__UserGroup.skill_id == Skill.id)
-        .exists()
+@dataclass(frozen=True)
+class SkillValidityUpdate:
+    skill_id: UUID
+    bundle_file_id: str | None
+    is_valid: bool
+
+
+@dataclass(frozen=True)
+class SkillUserState:
+    enabled: bool
+    can_toggle: bool
+    external_app_dependency: SkillExternalAppDependencyState | None
+
+
+def _is_shared_with_user(
+    user: User,
+    permission: SkillSharePermission | None = None,
+) -> ColumnElement[bool]:
+    stmt = (
+        select(Skill__User.skill_id)
+        .where(Skill__User.skill_id == Skill.id)
+        .where(Skill__User.user_id == user.id)
     )
-    return and_(
-        Skill.author_user_id == user_id,
-        Skill.built_in_skill_id.is_(None),
-        Skill.is_public.is_(False),
-        no_grants,
-    )
+    if permission is not None:
+        stmt = stmt.where(Skill__User.permission == permission)
+    return stmt.exists()
 
 
-def _add_user_visibility_filter(
-    stmt: Select[tuple[Skill]], user: User
-) -> Select[tuple[Skill]]:
-    """Restrict a `select(Skill)` to rows the given user can see:
-    is_public OR group-granted OR their own personal skill.
-
-    Admins get NO bypass here on purpose: this filter also feeds sandbox
-    injection, and a bypass would push every user's personal skill
-    (untrusted content) into admins' agent contexts. Admin oversight lives
-    on the /admin/skills surface instead.
-    """
-    group_grant_exists = (
+def _is_shared_with_user_group(
+    user: User,
+    permission: SkillSharePermission | None = None,
+) -> ColumnElement[bool]:
+    stmt = (
         select(Skill__UserGroup.skill_id)
         .join(
             User__UserGroup,
@@ -101,37 +122,105 @@ def _add_user_visibility_filter(
         )
         .where(Skill__UserGroup.skill_id == Skill.id)
         .where(User__UserGroup.user_id == user.id)
-        .exists()
+    )
+    if permission is not None:
+        stmt = stmt.where(Skill__UserGroup.permission == permission)
+    return stmt.exists()
+
+
+def _is_group_shared_only_within_managed_scope(user: User) -> ColumnElement[bool]:
+    """A scoped manager may edit a skill only when every group it is shared with
+    is one they manage, and it isn't published org-wide. Delegates to the shared
+    read-side helper so this can't drift from the write-side GATE 2."""
+    return within_managed_scope_clause(
+        resource_id_col=Skill.id,
+        junction_resource_col=Skill__UserGroup.skill_id,
+        junction_group_col=Skill__UserGroup.user_group_id,
+        non_public_clause=Skill.public_permission.is_(None),
+        managed_subq=scoped_group_ids_subquery(user),
     )
 
-    return stmt.where(
-        or_(
-            Skill.is_public.is_(True),
-            group_grant_exists,
-            _personal_skill_clause(user.id),
+
+def _is_owned_custom_skill(user: User) -> ColumnElement[bool]:
+    return and_(
+        Skill.author_user_id == user.id,
+        Skill.built_in_skill_id.is_(None),
+    )
+
+
+def skill_visible_to_user(user: User) -> ColumnElement[bool]:
+    return or_(
+        Skill.public_permission.isnot(None),
+        _is_shared_with_user(user),
+        _is_shared_with_user_group(user),
+        _is_owned_custom_skill(user),
+    )
+
+
+def _is_editable_by_user(user: User) -> ColumnElement[bool]:
+    editable = or_(
+        _is_owned_custom_skill(user),
+        _is_shared_with_user(user, SkillSharePermission.EDITOR),
+        _is_shared_with_user_group(user, SkillSharePermission.EDITOR),
+        Skill.public_permission == SkillSharePermission.EDITOR,
+    )
+    if has_permission(user, Permission.MANAGE_SKILLS) is PermissionAuthority.SCOPED:
+        editable = or_(editable, _is_group_shared_only_within_managed_scope(user))
+    return editable
+
+
+def _is_required_for_user(user: User) -> ColumnElement[bool]:
+    return and_(
+        Skill.installation_policy == SkillInstallationPolicy.REQUIRED,
+        skill_visible_to_user(user),
+    )
+
+
+def _is_enabled_for_user(user: User) -> ColumnElement[bool]:
+    preference = (
+        select(UserSkillPreference.enabled)
+        .where(
+            UserSkillPreference.user_id == user.id,
+            UserSkillPreference.skill_id == Skill.id,
         )
+        .correlate(Skill)
+        .scalar_subquery()
+    )
+    selected_name = exists().where(
+        UserSkillPreference.user_id == user.id,
+        UserSkillPreference.name == Skill.name,
+        UserSkillPreference.enabled.is_(True),
+        UserSkillPreference.skill_id.in_(
+            select(Skill.id).where(skill_visible_to_user(user)).correlate(None)
+        ),
+    )
+    visible = skill_visible_to_user(user)
+    required_name = Skill.name.in_(
+        select(Skill.name).where(_is_required_for_user(user)).correlate(None)
+    )
+    return or_(
+        Skill.built_in_skill_id.isnot(None),
+        _is_required_for_user(user),
+        and_(
+            ~required_name,
+            or_(
+                preference.is_(True),
+                and_(
+                    Skill.installation_policy == SkillInstallationPolicy.DEFAULT,
+                    visible,
+                    preference.is_(None),
+                    ~selected_name,
+                ),
+            ),
+        ),
     )
 
 
-def visible_skill_ids_for_user(user: User, db_session: Session) -> set[UUID]:
-    """Enabled skill ids the user can see (public / group-granted / personal).
-
-    A lightweight authorization primitive (ids only, for membership checks such
-    as which external apps a user may connect) — distinct from
-    ``list_skills_for_user``, which is the skills-endpoint listing and excludes
-    external-app-backed skills. The shared visibility predicate is
-    ``_add_user_visibility_filter``."""
-    stmt = _add_user_visibility_filter(
-        select(Skill).where(Skill.enabled.is_(True)), user
-    ).with_only_columns(Skill.id)
-    return set(db_session.scalars(stmt))
-
-
-def _exclude_unavailable_built_ins(
+def _exclude_unavailable_built_in_skills(
     stmt: Select[tuple[Skill]], db_session: Session
 ) -> Select[tuple[Skill]]:
     """Hide built-ins whose codified ``is_available(db)`` returns False.
-    User reads use this; admin reads don't (admins see all rows)."""
+    User-facing reads use this; admin reads don't (admins see all rows)."""
     unavailable = [
         d.built_in_skill_id
         for d in BUILT_IN_SKILLS.values()
@@ -147,350 +236,70 @@ def _exclude_unavailable_built_ins(
     )
 
 
-def _external_app_skill_ids_subquery() -> Select[tuple[UUID]]:
-    """Subquery of every skill id backed by an ``external_app`` row.
-
-    Used with ``Skill.id.notin_(...)`` to keep external-app-backed skills
-    out of the skills endpoint — they're managed through the
-    external-apps API instead.
-    """
-    return select(ExternalApp.skill_id)
-
-
-def _skill_ids_blocked_by_external_app_auth(
-    user: User, db_session: Session
-) -> list[UUID]:
-    """Skill ids to withhold from *user*'s sandbox: external-app-backed
-    skills the user has not authenticated for.
-
-    Each external app is left-joined to this user's credential row; an app
-    the user can't use yet (missing required credential keys) has its skill
-    blocked. Apps that need no per-user credentials, or that the user has
-    already configured, are not blocked.
-    """
-    rows = db_session.execute(
-        select(ExternalApp, ExternalAppUserCredential).join(
-            ExternalAppUserCredential,
-            and_(
-                ExternalAppUserCredential.external_app_id == ExternalApp.id,
-                ExternalAppUserCredential.user_id == user.id,
-            ),
-            isouter=True,
-        )
-    ).all()
-    return [
-        app.skill_id
-        for app, user_cred in rows
-        if not is_user_authenticated_for_app(app, user_cred)
-    ]
-
-
-def list_skills_for_user(user: User, db_session: Session) -> Sequence[Skill]:
-    """Skills the user sees in the skills endpoint.
-
-    External-app-backed skills are excluded unconditionally — they're
-    surfaced (and mutated) via the external-apps API only. Use
-    ``list_skills_for_sandbox_injection`` to get the wider set the
-    sandbox actually receives (which includes authenticated external
-    apps).
-
-    Disabled skills are hidden EXCEPT the user's own personal skills,
-    which stay listed (greyed out in the UI) so the owner can re-enable
-    them. Sandbox injection never includes disabled skills.
-    """
-    stmt = (
-        select(Skill)
-        .where(or_(Skill.enabled.is_(True), _personal_skill_clause(user.id)))
-        .where(Skill.id.notin_(_external_app_skill_ids_subquery()))
-        .options(selectinload(Skill.author))
-        .order_by(Skill.name)
+def _skill_select_with_eager_load(*, order_by_name: bool) -> Select[tuple[Skill]]:
+    stmt = select(Skill).options(
+        selectinload(Skill.author),
+        selectinload(Skill.user_shares).selectinload(Skill__User.user),
+        selectinload(Skill.group_shares).selectinload(Skill__UserGroup.user_group),
     )
-    stmt = _add_user_visibility_filter(stmt, user)
-    stmt = _exclude_unavailable_built_ins(stmt, db_session)
-    return list(db_session.scalars(stmt))
+    if order_by_name:
+        stmt = stmt.order_by(Skill.name, Skill.id)
+    return stmt
 
 
-def fetch_skill_for_user(
-    skill_id: UUID, user: User, db_session: Session
-) -> Skill | None:
-    """Skill the user can read via the skills endpoint. Returns ``None``
-    for external-app-backed rows even when the id matches — the skills
-    endpoint must not be a mutation seam for external apps. Disabled
-    skills resolve only for their owner (own-personal rows)."""
-    stmt = (
-        select(Skill)
-        .where(Skill.id == skill_id)
-        .where(or_(Skill.enabled.is_(True), _personal_skill_clause(user.id)))
-        .where(Skill.id.notin_(_external_app_skill_ids_subquery()))
-        .options(selectinload(Skill.author))
-    )
-    stmt = _add_user_visibility_filter(stmt, user)
-    stmt = _exclude_unavailable_built_ins(stmt, db_session)
-    return db_session.scalars(stmt).one_or_none()
-
-
-def fetch_skill_for_user_by_slug(
-    slug: str, user: User, db_session: Session
-) -> Skill | None:
-    """Slug variant of ``fetch_skill_for_user``. Same exclusion: never
-    returns external-app-backed skills."""
-    stmt = (
-        select(Skill)
-        .where(Skill.slug == slug)
-        .where(or_(Skill.enabled.is_(True), _personal_skill_clause(user.id)))
-        .where(Skill.id.notin_(_external_app_skill_ids_subquery()))
-        .options(selectinload(Skill.author))
-    )
-    stmt = _add_user_visibility_filter(stmt, user)
-    stmt = _exclude_unavailable_built_ins(stmt, db_session)
-    return db_session.scalars(stmt).one_or_none()
-
-
-def list_skills_for_sandbox_injection(
-    user: User, db_session: Session
-) -> Sequence[Skill]:
-    """Skills delivered into *user*'s sandbox: every regular skill they
-    can see, plus the external-app-backed skills they've authenticated
-    for. Used by the sandbox skill-push path, NOT by the skills
-    endpoint (which excludes external apps entirely)."""
-    blocked = _skill_ids_blocked_by_external_app_auth(user, db_session)
-    stmt = (
-        select(Skill)
-        .where(Skill.enabled.is_(True))
-        .where(Skill.id.notin_(blocked))
-        .options(selectinload(Skill.author))
-        .order_by(Skill.name)
-    )
-    stmt = _add_user_visibility_filter(stmt, user)
-    stmt = _exclude_unavailable_built_ins(stmt, db_session)
-    return list(db_session.scalars(stmt))
-
-
-def fetch_skill_by_id(skill_id: UUID, db_session: Session) -> Skill | None:
-    stmt = select(Skill).where(Skill.id == skill_id).options(selectinload(Skill.author))
-    return db_session.scalars(stmt).one_or_none()
-
-
-def list_skills_for_admin(db_session: Session) -> Sequence[Skill]:
-    stmt = select(Skill).options(selectinload(Skill.author)).order_by(Skill.name)
-    return list(db_session.scalars(stmt))
-
-
-def create_skill__no_commit(
+def _skill_select_for_management_policy(
     *,
-    slug: str,
-    name: str,
-    description: str,
-    bundle_file_id: str,
-    bundle_sha256: str,
-    is_public: bool,
-    author_user_id: UUID | None,
+    policy: SkillManagementPolicy,
     db_session: Session,
-) -> Skill:
-    existing = db_session.scalars(select(Skill.id).where(Skill.slug == slug)).first()
-    if existing is not None:
-        raise OnyxError(
-            OnyxErrorCode.DUPLICATE_RESOURCE,
-            f"A skill with slug '{slug}' already exists.",
+    user: User,
+    order_by_name: bool,
+) -> Select[tuple[Skill]]:
+    stmt = _skill_select_with_eager_load(order_by_name=order_by_name)
+    if policy == SkillManagementPolicy.VIEW:
+        # Associated custom skills are first-class; provider-owned built-ins
+        # remain represented only through the Apps surfaces.
+        stmt = stmt.where(
+            or_(
+                Skill.built_in_skill_id.is_(None),
+                ~exists().where(ExternalApp__Skill.skill_id == Skill.id),
+            )
         )
+        if has_global_permission(user, Permission.MANAGE_SKILLS):
+            return stmt
+        stmt = stmt.where(skill_visible_to_user(user))
+        return _exclude_unavailable_built_in_skills(stmt, db_session)
 
-    skill = Skill(
-        slug=slug,
-        name=name,
-        description=description,
-        bundle_file_id=bundle_file_id,
-        bundle_sha256=bundle_sha256,
-        is_public=is_public,
-        author_user_id=author_user_id,
-        enabled=True,
+    if policy == SkillManagementPolicy.EDIT:
+        stmt = stmt.where(Skill.built_in_skill_id.is_(None))
+        if has_global_permission(user, Permission.MANAGE_SKILLS):
+            return stmt
+        return stmt.where(_is_editable_by_user(user))
+
+    raise ValueError(f"Unknown skill management policy: {policy}")
+
+
+def get_group_ids_for_skill(skill_id: UUID, db_session: Session) -> list[int]:
+    """Group ids a skill is shared with — the scope input for GATE 2 checks."""
+    return list(
+        db_session.scalars(
+            select(Skill__UserGroup.user_group_id).where(
+                Skill__UserGroup.skill_id == skill_id
+            )
+        )
     )
-    db_session.add(skill)
-    try:
-        db_session.flush()
-    except IntegrityError as e:
-        if is_unique_violation(e, SKILL_SLUG_UNIQUE_CONSTRAINT):
-            raise OnyxError(
-                OnyxErrorCode.DUPLICATE_RESOURCE,
-                f"A skill with slug '{slug}' already exists.",
-            ) from e
-        raise
-    return skill
-
-
-def create_built_in_skill_row__no_commit(
-    *,
-    built_in_skill_id: str,
-    name: str,
-    description: str,
-    is_public: bool,
-    enabled: bool,
-    author_user_id: UUID | None = None,
-    db_session: Session,
-) -> Skill:
-    """Create a built-in-style ``Skill`` row: ``built_in_skill_id`` set,
-    ``slug == built_in_skill_id`` (the stable on-disk dir name), bundle fields
-    NULL (per the XOR check constraint). Used for external-app providers, whose
-    rows are created on demand rather than seeded.
-
-    Because the slug is the (globally unique) built-in id, a tenant can hold at
-    most one row per provider — a second attempt raises
-    ``OnyxError(DUPLICATE_RESOURCE)``, which is the desired "connect Slack once"
-    behaviour.
-    """
-    existing = db_session.scalars(
-        select(Skill.id).where(Skill.slug == built_in_skill_id)
-    ).first()
-    if existing is not None:
-        raise OnyxError(
-            OnyxErrorCode.DUPLICATE_RESOURCE,
-            f"A skill with slug '{built_in_skill_id}' already exists.",
-        )
-
-    skill = Skill(
-        slug=built_in_skill_id,
-        name=name,
-        description=description,
-        built_in_skill_id=built_in_skill_id,
-        bundle_file_id=None,
-        bundle_sha256=None,
-        is_public=is_public,
-        author_user_id=author_user_id,
-        enabled=enabled,
-    )
-    db_session.add(skill)
-    try:
-        db_session.flush()
-    except IntegrityError as e:
-        if is_unique_violation(e, SKILL_SLUG_UNIQUE_CONSTRAINT):
-            raise OnyxError(
-                OnyxErrorCode.DUPLICATE_RESOURCE,
-                f"A skill with slug '{built_in_skill_id}' already exists.",
-            ) from e
-        raise
-    return skill
-
-
-def replace_skill_bundle(
-    *,
-    skill_id: UUID,
-    new_bundle_file_id: str,
-    new_bundle_sha256: str,
-    new_name: str,
-    new_description: str,
-    db_session: Session,
-) -> tuple[Skill, str]:
-    """Swap a custom skill's bundle blob and refresh its display metadata.
-
-    Returns ``(skill, old_bundle_file_id)`` so the caller can delete the
-    old blob from FileStore AFTER the transaction commits — never
-    inline.
-
-    Name and description come from the new bundle's SKILL.md frontmatter so
-    the DB row stays in lockstep with what's actually pushed to sandboxes.
-
-    Rejects built-in rows — they have no bundle.
-    """
-    skill = fetch_skill_by_id(skill_id, db_session)
-    if skill is None:
-        raise OnyxError(
-            OnyxErrorCode.NOT_FOUND,
-            f"Skill {skill_id} not found.",
-        )
-    if skill.built_in_skill_id is not None:
-        raise OnyxError(
-            OnyxErrorCode.INVALID_INPUT,
-            f"Skill '{skill.slug}' is a built-in and has no bundle.",
-        )
-
-    # Custom rows always have a bundle (XOR check constraint), but guard
-    # explicitly rather than assert so a corrupt row fails loud, not silent.
-    if skill.bundle_file_id is None:
-        raise OnyxError(
-            OnyxErrorCode.INVALID_INPUT,
-            f"Skill '{skill.slug}' has no bundle to replace.",
-        )
-
-    old_bundle_file_id = skill.bundle_file_id
-    skill.bundle_file_id = new_bundle_file_id
-    skill.bundle_sha256 = new_bundle_sha256
-    skill.name = new_name
-    skill.description = new_description
-    db_session.flush()
-    return skill, old_bundle_file_id
-
-
-def patch_skill(
-    *,
-    skill_id: UUID,
-    patch: SkillPatch,
-    db_session: Session,
-) -> Skill:
-    skill = fetch_skill_by_id(skill_id, db_session)
-    if skill is None:
-        raise OnyxError(
-            OnyxErrorCode.NOT_FOUND,
-            f"Skill {skill_id} not found.",
-        )
-
-    for field in ("is_public", "enabled"):
-        value = getattr(patch, field)
-        if not isinstance(value, UnsetType):
-            setattr(skill, field, value)
-
-    db_session.flush()
-    return skill
-
-
-def replace_skill_grants(
-    skill_id: UUID, group_ids: Sequence[int], db_session: Session
-) -> None:
-    if fetch_skill_by_id(skill_id, db_session) is None:
-        raise OnyxError(
-            OnyxErrorCode.NOT_FOUND,
-            f"Skill {skill_id} not found.",
-        )
-    db_session.execute(
-        delete(Skill__UserGroup).where(Skill__UserGroup.skill_id == skill_id)
-    )
-    seen: set[int] = set()
-    for group_id in group_ids:
-        if group_id in seen:
-            continue
-        seen.add(group_id)
-        db_session.add(Skill__UserGroup(skill_id=skill_id, user_group_id=group_id))
-    try:
-        db_session.flush()
-    except IntegrityError as e:
-        if is_fk_violation(e):
-            raise OnyxError(
-                OnyxErrorCode.INVALID_INPUT,
-                "One or more group IDs do not exist.",
-            ) from e
-        raise
-
-
-def delete_skill(skill_id: UUID, db_session: Session) -> str | None:
-    """Hard-delete a skill and return its `bundle_file_id` for caller cleanup."""
-    skill = fetch_skill_by_id(skill_id, db_session)
-    if skill is None:
-        return None
-    bundle_file_id = skill.bundle_file_id
-    db_session.delete(skill)
-    db_session.flush()
-    return bundle_file_id
 
 
 def affected_user_ids_for_skill(skill: Skill, db_session: Session) -> set[UUID]:
-    """Return user IDs with an active sandbox who should have this skill.
+    """Return user IDs with a running sandbox that should contain this skill.
 
-    Does not filter by ``enabled`` — callers use this for both enable and
-    disable transitions (the pushed fileset handles the actual filtering).
+    Deliberately does not filter by user preference: disable/delete flows still
+    need previous recipients so the push pipeline can remove the skill files.
     """
-    if skill.is_public:
+    if skill.public_permission is not None:
         stmt = select(Sandbox.user_id).where(Sandbox.status == SandboxStatus.RUNNING)
         return set(db_session.scalars(stmt))
 
-    stmt = (
+    group_share_stmt = (
         select(Sandbox.user_id)
         .join(
             User__UserGroup,
@@ -503,75 +312,690 @@ def affected_user_ids_for_skill(skill: Skill, db_session: Session) -> set[UUID]:
         .where(Skill__UserGroup.skill_id == skill.id)
         .where(Sandbox.status == SandboxStatus.RUNNING)
     )
-    user_ids = set(db_session.scalars(stmt))
+    user_ids = set(db_session.scalars(group_share_stmt))
+
+    user_share_stmt = (
+        select(Sandbox.user_id)
+        .join(
+            Skill__User,
+            Skill__User.user_id == Sandbox.user_id,
+        )
+        .where(Skill__User.skill_id == skill.id)
+        .where(Sandbox.status == SandboxStatus.RUNNING)
+    )
+    user_ids |= set(db_session.scalars(user_share_stmt))
 
     if skill.author_user_id is not None:
         author_stmt = (
             select(Sandbox.user_id)
             .where(Sandbox.user_id == skill.author_user_id)
             .where(Sandbox.status == SandboxStatus.RUNNING)
-            .where(
-                select(Skill.id)
-                .where(Skill.id == skill.id)
-                .where(_personal_skill_clause(skill.author_user_id))
-                .exists()
-            )
         )
         user_ids |= set(db_session.scalars(author_stmt))
 
     return user_ids
 
 
-def count_personal_skills_for_user(user_id: UUID, db_session: Session) -> int:
-    stmt = select(func.count(Skill.id)).where(_personal_skill_clause(user_id))
-    return db_session.scalar(stmt) or 0
-
-
-# Namespaced + user-hashed so unrelated users don't block each other and the
-# lock id can't collide with other advisory locks in the codebase.
-_PERSONAL_SKILL_LOCK_NAMESPACE = "onyx_personal_skill_lock"
-
-
-def _personal_skill_lock_id(user_id: UUID) -> int:
-    digest = hashlib.sha256(
-        f"{_PERSONAL_SKILL_LOCK_NAMESPACE}:{user_id}".encode()
-    ).digest()
-    # Full 64-bit key (not 32-bit hashtext) so distinct users don't collide;
-    # explicit big-endian so the id is stable across platforms.
-    # pg_advisory_xact_lock takes a signed 8-byte int.
-    return struct.unpack(">q", digest[:8])[0]
-
-
-def lock_personal_skills_for_user(user_id: UUID, db_session: Session) -> None:
-    """Serialize a user's concurrent personal-skill creates so the
-    count-then-insert cap check is race-free; released at transaction end."""
-    lock_id = _personal_skill_lock_id(user_id)
-    logger.debug(
-        "Acquiring personal-skill advisory lock for user %s (lock_id=%d)",
-        user_id,
-        lock_id,
-    )
-    db_session.execute(
-        text("SELECT pg_advisory_xact_lock(:lock_id)"),
-        {"lock_id": lock_id},
-    )
-    logger.debug("Acquired personal-skill advisory lock for user %s", user_id)
-
-
-def skill_ids_with_grants(skill_ids: Sequence[UUID], db_session: Session) -> set[UUID]:
-    """Subset of *skill_ids* that have at least one group grant row."""
-    if not skill_ids:
-        return set()
-    stmt = (
-        select(Skill__UserGroup.skill_id)
-        .where(Skill__UserGroup.skill_id.in_(skill_ids))
-        .distinct()
-    )
-    return set(db_session.scalars(stmt))
-
-
-def get_group_ids_for_skill(skill_id: UUID, db_session: Session) -> list[int]:
-    stmt = select(Skill__UserGroup.user_group_id).where(
-        Skill__UserGroup.skill_id == skill_id
+def list_skills(
+    *,
+    policy: SkillManagementPolicy,
+    db_session: Session,
+    user: User,
+) -> list[Skill]:
+    stmt = _skill_select_for_management_policy(
+        policy=policy,
+        db_session=db_session,
+        user=user,
+        order_by_name=True,
     )
     return list(db_session.scalars(stmt))
+
+
+def list_runtime_skills_for_user(
+    *,
+    db_session: Session,
+    user: User,
+) -> list[Skill]:
+    """Return the user's effective sandbox skills.
+
+    Management visibility, user selection, bundle validity, built-in
+    availability, and external-app readiness remain independent inputs.
+    """
+    external_app_dependencies = get_skill_external_app_dependencies(db_session, user)
+    ready_external_app_skill_ids = [
+        skill_id
+        for skill_id, dependency in external_app_dependencies.items()
+        if dependency.ready
+    ]
+    stmt = _skill_select_with_eager_load(order_by_name=True).where(
+        skill_visible_to_user(user),
+        _is_enabled_for_user(user),
+        or_(
+            ~exists().where(ExternalApp__Skill.skill_id == Skill.id),
+            Skill.id.in_(ready_external_app_skill_ids),
+        ),
+        or_(
+            Skill.built_in_skill_id.isnot(None),
+            Skill.is_valid.is_(None),
+            Skill.is_valid.is_(True),
+        ),
+    )
+    return list(
+        db_session.scalars(_exclude_unavailable_built_in_skills(stmt, db_session))
+    )
+
+
+def fetch_skill(
+    skill_id: UUID,
+    *,
+    policy: SkillManagementPolicy,
+    db_session: Session,
+    user: User,
+    lock_for_update: bool = False,
+) -> Skill | None:
+    stmt = _skill_select_for_management_policy(
+        policy=policy,
+        db_session=db_session,
+        user=user,
+        order_by_name=False,
+    ).where(Skill.id == skill_id)
+    if lock_for_update:
+        stmt = stmt.with_for_update(of=Skill)
+    return db_session.scalars(stmt).one_or_none()
+
+
+def add_new_skill__no_commit(
+    skill: Skill,
+    db_session: Session,
+) -> Skill:
+    db_session.add(skill)
+    db_session.flush()
+    return skill
+
+
+def _lock_user_skill_preferences(user_id: UUID, db_session: Session) -> None:
+    # Serialize preference changes without blocking foreign-key reads from sharing.
+    db_session.execute(
+        select(User.__table__.c.id)
+        .where(User.__table__.c.id == user_id)
+        .with_for_update(key_share=True)
+    )
+
+
+def enable_new_skill_if_name_available__no_commit(
+    skill: Skill,
+    user_id: UUID,
+    db_session: Session,
+) -> bool:
+    """Enable a newly inserted skill under the same user lock as toggles."""
+    _lock_user_skill_preferences(user_id, db_session)
+    user = db_session.get(User, user_id)
+    if user is None:
+        raise OnyxError(OnyxErrorCode.NOT_FOUND, "User not found.")
+    if skill.installation_policy == SkillInstallationPolicy.REQUIRED:
+        return True
+    if (
+        db_session.scalar(
+            select(Skill.id).where(
+                Skill.name == skill.name,
+                Skill.id != skill.id,
+                _is_enabled_for_user(user),
+            )
+        )
+        is not None
+    ):
+        return False
+    inserted_user_id = db_session.scalar(
+        insert(UserSkillPreference)
+        .values(user_id=user_id, skill_id=skill.id, name=skill.name, enabled=True)
+        .on_conflict_do_nothing()
+        .returning(UserSkillPreference.user_id)
+    )
+    return inserted_user_id is not None
+
+
+def replace_skill_bundle(
+    *,
+    skill: Skill,
+    new_bundle_file_id: str,
+    new_bundle_sha256: str,
+    new_description: str,
+    db_session: Session,
+) -> str:
+    """Swap a skill's bundle blob and refresh its description.
+
+    Returns the old bundle file id so the caller can delete the old blob from
+    FileStore after the transaction commits.
+
+    Rejects built-in rows — they have no bundle.
+    """
+    if not skill.is_custom:
+        raise OnyxError(
+            OnyxErrorCode.INVALID_INPUT,
+            f"Skill '{skill.name}' is a built-in and has no bundle.",
+        )
+
+    # Custom rows always have a bundle (XOR check constraint), but guard
+    # explicitly rather than assert so a corrupt row fails loud, not silent.
+    if skill.bundle_file_id is None:
+        raise OnyxError(
+            OnyxErrorCode.INVALID_INPUT,
+            f"Skill '{skill.name}' has no bundle to replace.",
+        )
+
+    old_bundle_file_id = skill.bundle_file_id
+    skill.bundle_file_id = new_bundle_file_id
+    skill.bundle_sha256 = new_bundle_sha256
+    skill.description = new_description
+    skill.is_valid = True
+    db_session.flush()
+    return old_bundle_file_id
+
+
+def set_skill_public_permission(
+    *,
+    skill: Skill,
+    public_permission: SkillSharePermission | None,
+    db_session: Session,
+) -> None:
+    is_associated = db_session.scalar(
+        select(
+            exists().where(
+                ExternalApp__Skill.skill_id == skill.id,
+            )
+        )
+    )
+    if is_associated and public_permission != SkillSharePermission.VIEWER:
+        raise OnyxError(
+            OnyxErrorCode.INVALID_INPUT,
+            "Skills associated with an external app must remain visible to the "
+            "organization with viewer access.",
+        )
+    if public_permission is None and skill.is_custom and skill.author_user_id is None:
+        raise OnyxError(
+            OnyxErrorCode.CONFLICT,
+            "Assign an owner before making this skill private.",
+        )
+    skill.public_permission = public_permission
+    db_session.flush()
+
+
+def skill_user_states(
+    user: User,
+    skill_ids: Iterable[UUID],
+    db_session: Session,
+) -> dict[UUID, SkillUserState]:
+    requested_ids = set(skill_ids)
+    if not requested_ids:
+        return {}
+
+    external_app_dependencies = get_skill_external_app_dependencies(
+        db_session,
+        user,
+        requested_ids,
+    )
+    rows = db_session.execute(
+        select(
+            Skill.id,
+            _is_enabled_for_user(user).label("enabled"),
+            skill_visible_to_user(user).label("visible"),
+            and_(
+                Skill.built_in_skill_id.is_(None),
+                Skill.is_valid.is_not(False),
+                Skill.installation_policy != SkillInstallationPolicy.REQUIRED,
+            ).label("supports_preference"),
+        ).where(Skill.id.in_(requested_ids))
+    )
+    return {
+        skill_id: SkillUserState(
+            enabled=enabled,
+            can_toggle=visible
+            and supports_preference
+            and (
+                enabled
+                or skill_id not in external_app_dependencies
+                or external_app_dependencies[skill_id].ready
+            ),
+            external_app_dependency=external_app_dependencies.get(skill_id),
+        )
+        for skill_id, enabled, visible, supports_preference in rows
+    }
+
+
+def set_skill_enabled_for_user(
+    *,
+    skill_id: UUID,
+    enabled: bool,
+    replace_conflict: bool = False,
+    user: User,
+    db_session: Session,
+) -> Skill:
+    _lock_user_skill_preferences(user.id, db_session)
+    skill = fetch_skill(
+        skill_id,
+        policy=SkillManagementPolicy.VIEW,
+        user=user,
+        db_session=db_session,
+        lock_for_update=True,
+    )
+    if skill is None:
+        raise OnyxError(
+            OnyxErrorCode.NOT_FOUND,
+            "Skill is not visible.",
+        )
+
+    state = skill_user_states(user, [skill.id], db_session)[skill.id]
+    if not state.can_toggle:
+        raise OnyxError(
+            OnyxErrorCode.INVALID_INPUT,
+            "This skill cannot be enabled or disabled.",
+        )
+
+    if enabled:
+        required = db_session.scalar(
+            select(Skill.id).where(
+                Skill.name == skill.name,
+                Skill.id != skill.id,
+                _is_required_for_user(user),
+            )
+        )
+        if required is not None:
+            raise OnyxError(
+                OnyxErrorCode.SKILL_NAME_CONFLICT,
+                "A required skill already uses this name.",
+            )
+        conflicts = db_session.scalars(
+            select(Skill.id).where(
+                Skill.name == skill.name,
+                Skill.id != skill.id,
+                _is_enabled_for_user(user),
+            )
+        ).all()
+        if conflicts:
+            if not replace_conflict:
+                raise OnyxError(
+                    OnyxErrorCode.SKILL_NAME_CONFLICT,
+                    f"Another skill named '{skill.name}' is already enabled.",
+                )
+            db_session.execute(
+                insert(UserSkillPreference)
+                .values(
+                    [
+                        {
+                            "user_id": user.id,
+                            "skill_id": conflict,
+                            "name": skill.name,
+                            "enabled": False,
+                        }
+                        for conflict in conflicts
+                    ]
+                )
+                .on_conflict_do_update(
+                    index_elements=[
+                        UserSkillPreference.user_id,
+                        UserSkillPreference.skill_id,
+                    ],
+                    set_={"enabled": False},
+                )
+            )
+    db_session.execute(
+        insert(UserSkillPreference)
+        .values(user_id=user.id, skill_id=skill.id, name=skill.name, enabled=enabled)
+        .on_conflict_do_update(
+            index_elements=[UserSkillPreference.user_id, UserSkillPreference.skill_id],
+            set_={"enabled": enabled},
+        )
+    )
+    return skill
+
+
+def set_skill_installation_policy(
+    skill: Skill,
+    policy: SkillInstallationPolicy,
+    db_session: Session,
+) -> None:
+    if policy != SkillInstallationPolicy.AVAILABLE and not skill.is_custom:
+        raise OnyxError(
+            OnyxErrorCode.INVALID_INPUT,
+            "Installation policies apply only to custom skills.",
+        )
+    try:
+        with db_session.begin_nested():
+            skill.installation_policy = policy
+            db_session.flush()
+    except IntegrityError as exc:
+        if not is_unique_violation(exc, "uq_skill_automatic_name"):
+            raise
+        raise OnyxError(
+            OnyxErrorCode.SKILL_NAME_CONFLICT,
+            "Another automatically installed skill already uses this name.",
+        ) from exc
+
+
+def _flush_shares(db_session: Session, fk_violation_detail: str) -> None:
+    try:
+        db_session.flush()
+    except IntegrityError as e:
+        if is_fk_violation(e):
+            raise OnyxError(OnyxErrorCode.INVALID_INPUT, fk_violation_detail) from e
+        raise
+
+
+def replace_skill_shares(
+    *,
+    skill: Skill,
+    db_session: Session,
+    user_shares: Mapping[UUID, SkillSharePermission] | None = None,
+    group_shares: Mapping[int, SkillSharePermission] | None = None,
+) -> None:
+    if user_shares is not None:
+        db_session.execute(delete(Skill__User).where(Skill__User.skill_id == skill.id))
+        for user_id, permission in user_shares.items():
+            db_session.add(
+                Skill__User(skill_id=skill.id, user_id=user_id, permission=permission)
+            )
+        _flush_shares(db_session, "One or more user share targets do not exist.")
+        db_session.expire(skill, ["user_shares"])
+
+    if group_shares is not None:
+        assert_not_shared_with_default_group(db_session, list(group_shares))
+        db_session.execute(
+            delete(Skill__UserGroup).where(Skill__UserGroup.skill_id == skill.id)
+        )
+        for group_id, permission in group_shares.items():
+            db_session.add(
+                Skill__UserGroup(
+                    skill_id=skill.id,
+                    user_group_id=group_id,
+                    permission=permission,
+                )
+            )
+        _flush_shares(db_session, "One or more group share targets do not exist.")
+        db_session.expire(skill, ["group_shares"])
+
+
+def transfer_skill_ownership(
+    *,
+    skill: Skill,
+    new_owner_user_id: UUID,
+    db_session: Session,
+) -> None:
+    if not skill.is_custom:
+        raise OnyxError(
+            OnyxErrorCode.INVALID_INPUT,
+            f"Skill '{skill.name}' is a built-in and cannot have its ownership transferred.",
+        )
+
+    previous_owner_user_id = skill.author_user_id
+    if new_owner_user_id == previous_owner_user_id:
+        return
+
+    try:
+        skill.author_user_id = new_owner_user_id
+        db_session.execute(
+            delete(Skill__User).where(
+                Skill__User.skill_id == skill.id,
+                Skill__User.user_id == new_owner_user_id,
+            )
+        )
+        if previous_owner_user_id is not None:
+            share_upsert = (
+                insert(Skill__User)
+                .values(
+                    skill_id=skill.id,
+                    user_id=previous_owner_user_id,
+                    permission=SkillSharePermission.EDITOR,
+                )
+                .on_conflict_do_update(
+                    index_elements=[Skill__User.skill_id, Skill__User.user_id],
+                    set_={"permission": SkillSharePermission.EDITOR},
+                )
+                .returning(Skill__User)
+            )
+            db_session.scalars(
+                share_upsert,
+                execution_options={"populate_existing": True},
+            ).one()
+        db_session.flush()
+    except IntegrityError as e:
+        if is_fk_violation(e):
+            raise OnyxError(
+                OnyxErrorCode.INVALID_INPUT,
+                "New owner user does not exist.",
+            ) from e
+        raise
+
+
+def delete_skill(skill: Skill, db_session: Session) -> str | None:
+    """Hard-delete a skill and return its `bundle_file_id` for caller cleanup."""
+    bundle_file_id = skill.bundle_file_id
+    db_session.delete(skill)
+    db_session.flush()
+    return bundle_file_id
+
+
+def persist_skill_validity(
+    updates: Iterable[SkillValidityUpdate],
+) -> None:
+    """Persist classifications if each skill still references the observed bundle."""
+    if not updates:
+        return
+
+    with get_session_with_current_tenant() as db_session:
+        for validity_update in updates:
+            bundle_matches = (
+                Skill.bundle_file_id == validity_update.bundle_file_id
+                if validity_update.bundle_file_id is not None
+                else Skill.bundle_file_id.is_(None)
+            )
+            db_session.execute(
+                update(Skill)
+                .where(
+                    Skill.id == validity_update.skill_id,
+                    bundle_matches,
+                    Skill.is_valid.is_(None),
+                )
+                .values(is_valid=validity_update.is_valid)
+            )
+        db_session.commit()
+
+
+@dataclass(frozen=True)
+class SkillSharingChange:
+    """A partial update to a skill's access. None leaves a setting unchanged;
+    set_public_permission marks public_permission as supplied."""
+
+    public_permission: SkillSharePermission | None = None
+    set_public_permission: bool = False
+    installation_policy: SkillInstallationPolicy | None = None
+    user_shares: Mapping[UUID, SkillSharePermission] | None = None
+    group_shares: Mapping[int, SkillSharePermission] | None = None
+
+
+SkillBulkAction = Literal["share", "enable", "disable", "delete"]
+
+
+def ensure_can_edit_org_visibility(skill: Skill, user: User) -> None:
+    if skill.author_user_id == user.id:
+        return
+    if has_global_permission(user, Permission.MANAGE_SKILLS):
+        return
+    raise OnyxError(
+        OnyxErrorCode.INSUFFICIENT_PERMISSIONS,
+        "You do not have permission to change organization-wide skill access.",
+    )
+
+
+def _assert_group_share_within_scope(
+    skill: Skill,
+    change: SkillSharingChange,
+    user: User,
+    db_session: Session,
+) -> None:
+    """Changing a skill's group shares is a MANAGE_SKILLS action, matching how
+    agents treat group attachment. EDIT on the skill is not enough: an owner
+    could otherwise publish into any group and inject the skill into that group
+    manager's scope. Shares are read from the DB, never the request, so a
+    reassignment cannot escape scope. Re-sending the current set is a no-op."""
+    if change.group_shares is None:
+        return
+    current = {share.user_group_id: share.permission for share in skill.group_shares}
+    if current == dict(change.group_shares):
+        return
+    assert_within_scope(
+        user,
+        db_session,
+        permission=Permission.MANAGE_SKILLS,
+        current_group_ids=list(current),
+        requested_group_ids=list(change.group_shares),
+        is_non_public=skill.public_permission is None
+        and change.public_permission is None,
+    )
+
+
+def share_skill__no_commit(
+    skill: Skill,
+    change: SkillSharingChange,
+    user: User,
+    db_session: Session,
+    *,
+    merge_existing: bool = False,
+) -> set[UUID]:
+    """Apply an access change and return every user whose sandbox is affected,
+    before or after the change. With merge_existing, supplied user and group
+    grants are added to the current ones instead of replacing them."""
+    if change.installation_policy is not None and not has_global_permission(
+        user, Permission.FULL_ADMIN_PANEL_ACCESS
+    ):
+        raise OnyxError(
+            OnyxErrorCode.INSUFFICIENT_PERMISSIONS,
+            "Only admins can change skill installation policies.",
+        )
+    if change.set_public_permission:
+        ensure_can_edit_org_visibility(skill, user)
+    # Anchor on the pre-call visibility so a public->private convert plus a
+    # group-share in one request can't slip a published skill into managed scope.
+    _assert_group_share_within_scope(skill, change, user, db_session)
+
+    before = affected_user_ids_for_skill(skill, db_session)
+    if change.set_public_permission:
+        set_skill_public_permission(
+            skill=skill,
+            public_permission=change.public_permission,
+            db_session=db_session,
+        )
+    if change.installation_policy is not None:
+        set_skill_installation_policy(skill, change.installation_policy, db_session)
+
+    user_shares: dict[UUID, SkillSharePermission] | None = None
+    if change.user_shares is not None:
+        user_shares = {
+            user_id: permission
+            for user_id, permission in change.user_shares.items()
+            if user_id != skill.author_user_id
+        }
+        if merge_existing:
+            user_shares = {
+                share.user_id: share.permission for share in skill.user_shares
+            } | user_shares
+    group_shares: dict[int, SkillSharePermission] | None = None
+    if change.group_shares is not None:
+        group_shares = dict(change.group_shares)
+        if merge_existing:
+            group_shares = {
+                share.user_group_id: share.permission for share in skill.group_shares
+            } | group_shares
+    replace_skill_shares(
+        skill=skill,
+        user_shares=user_shares,
+        group_shares=group_shares,
+        db_session=db_session,
+    )
+    return before | affected_user_ids_for_skill(skill, db_session)
+
+
+def delete_skill_for_user__no_commit(
+    skill: Skill, user: User, db_session: Session
+) -> tuple[set[UUID], str | None]:
+    """Delete a skill the user may edit. Returns the affected users and the
+    bundle file id for caller cleanup."""
+    if (
+        skill.installation_policy == SkillInstallationPolicy.REQUIRED
+        and not has_global_permission(user, Permission.FULL_ADMIN_PANEL_ACCESS)
+    ):
+        raise OnyxError(
+            OnyxErrorCode.INSUFFICIENT_PERMISSIONS,
+            "Only admins can delete required skills.",
+        )
+    affected = affected_user_ids_for_skill(skill, db_session)
+    return affected, delete_skill(skill, db_session)
+
+
+def create_skill_from_bundle__no_commit(
+    ingested: IngestedBundle,
+    change: SkillSharingChange | None,
+    auto_enable: bool,
+    user: User,
+    db_session: Session,
+) -> tuple[Skill, bool, set[UUID]]:
+    """Create a skill from a stored bundle inside a savepoint, so a name
+    conflict or a rejected access change rolls back this skill only. Returns
+    the skill, whether it was enabled for the user, and the affected users."""
+    with db_session.begin_nested():
+        skill = add_new_skill__no_commit(
+            Skill(
+                name=ingested.canonical_name,
+                description=ingested.description,
+                bundle_file_id=ingested.bundle_file_id,
+                bundle_sha256=ingested.bundle_sha256,
+                is_valid=True,
+                author_user_id=user.id,
+            ),
+            db_session,
+        )
+        affected: set[UUID] = set()
+        if change is not None:
+            affected = share_skill__no_commit(skill, change, user, db_session)
+        enabled = auto_enable and enable_new_skill_if_name_available__no_commit(
+            skill, user.id, db_session
+        )
+        if enabled:
+            affected.add(user.id)
+    return skill, enabled, affected
+
+
+def bulk_update_skill__no_commit(
+    skill_id: UUID,
+    action: SkillBulkAction,
+    change: SkillSharingChange | None,
+    user: User,
+    db_session: Session,
+) -> tuple[set[UUID], str | None]:
+    """Apply one bulk action to one skill inside a savepoint, so a failure
+    rolls back this skill only. Returns the affected users and, for a delete,
+    the bundle file id for caller cleanup."""
+    with db_session.begin_nested():
+        if action in ("enable", "disable"):
+            set_skill_enabled_for_user(
+                skill_id=skill_id,
+                enabled=action == "enable",
+                user=user,
+                db_session=db_session,
+            )
+            return {user.id}, None
+        skill = fetch_skill(
+            skill_id,
+            policy=SkillManagementPolicy.EDIT,
+            user=user,
+            db_session=db_session,
+            lock_for_update=True,
+        )
+        if skill is None:
+            raise OnyxError(OnyxErrorCode.NOT_FOUND, "Skill not found")
+        if action == "share":
+            if change is None:
+                raise OnyxError(OnyxErrorCode.INVALID_INPUT, "Sharing is required.")
+            return share_skill__no_commit(
+                skill, change, user, db_session, merge_existing=True
+            ), None
+        return delete_skill_for_user__no_commit(skill, user, db_session)

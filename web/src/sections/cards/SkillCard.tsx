@@ -1,13 +1,32 @@
 "use client";
 
-import { useCallback } from "react";
-import { Button, Switch, Tag } from "@opal/components";
-import { Content } from "@opal/layouts";
-import { SvgBlocks, SvgTrash, SvgUploadCloud, SvgUser } from "@opal/icons";
-import { CardItemLayout } from "@/layouts/general-layouts";
-import { Interactive } from "@opal/core";
-import { Card } from "@/refresh-components/cards";
+import { useCallback, type MouseEvent } from "react";
+import { useTranslations } from "next-intl";
+import {
+  Button,
+  Card,
+  InputSwitch,
+  InputCheckbox,
+  Badge,
+  Text,
+  Tooltip,
+} from "@opal/components";
+import { Content, Section } from "@opal/layouts";
+import {
+  SvgBlocks,
+  SvgEdit,
+  SvgPlug,
+  SvgShare,
+  SvgTrash,
+  SvgUser,
+} from "@opal/icons";
+import { useUser } from "@/providers/UserProvider";
 import { useSettings } from "@/lib/settings/hooks";
+import type {
+  CustomSkill,
+  SkillExternalAppDependency,
+} from "@/lib/skills/types";
+import { cn } from "@opal/utils";
 
 export type SkillCardSource = "builtin" | "custom";
 
@@ -15,6 +34,12 @@ interface SkillCardItemBase {
   id: string;
   name: string;
   description: string;
+  enabled: boolean;
+  can_toggle: boolean;
+  /** External app this skill needs. Required for both sources: a built-in
+   * provider's associated skill is a built-in row, so reading this off the
+   * custom variant only would silently drop every built-in app. */
+  external_app: SkillExternalAppDependency | null;
 }
 
 export interface BuiltinSkillCardItem extends SkillCardItemBase {
@@ -25,131 +50,325 @@ export interface BuiltinSkillCardItem extends SkillCardItemBase {
 
 export interface CustomSkillCardItem extends SkillCardItemBase {
   source: "custom";
+  skill: CustomSkill;
   author_email?: string | null;
   /** True when the skill is a personal skill owned by the current user. */
   is_personal?: boolean;
-  /** Disabled skills render greyed out; owners can re-enable via the toggle. */
-  enabled?: boolean;
 }
 
 export type SkillCardItem = BuiltinSkillCardItem | CustomSkillCardItem;
 
 export interface SkillCardProps {
   item: SkillCardItem;
+  hasEnabledNameConflict?: boolean;
   onClick?: (item: SkillCardItem) => void;
-  /** Shown for owned personal skills only. */
-  onReplaceBundle?: (item: CustomSkillCardItem) => void;
+  onEdit?: (item: CustomSkillCardItem) => void;
+  onShare?: (item: CustomSkillCardItem) => void;
   onDelete?: (item: CustomSkillCardItem) => void;
-  onToggleEnabled?: (item: CustomSkillCardItem, enabled: boolean) => void;
-  /** Disables the action controls while a mutation for any card is in flight. */
-  busy?: boolean;
+  onEnabledChange?: (item: SkillCardItem, enabled: boolean) => void;
+  enablementPending?: boolean;
+  selection?: {
+    checked: boolean;
+    disabled: boolean;
+    onCheckedChange: (checked: boolean) => void;
+  };
 }
 
 export default function SkillCard({
   item,
+  hasEnabledNameConflict = false,
   onClick,
-  onReplaceBundle,
+  onEdit,
+  onShare,
   onDelete,
-  onToggleEnabled,
-  busy = false,
+  onEnabledChange,
+  enablementPending = false,
+  selection,
 }: SkillCardProps) {
+  const t = useTranslations("cards");
+  const skillCopy = useTranslations("skills");
   const { appName } = useSettings();
 
   const handleClick = useCallback(() => {
     onClick?.(item);
   }, [onClick, item]);
 
+  const { isAdmin } = useUser();
+  const isRequired =
+    item.source === "custom" && item.skill.installation_policy === "REQUIRED";
+
   const authorTitle =
     item.source === "builtin" ? appName : item.author_email || appName;
-  const isDisabled = item.source === "custom" && item.enabled === false;
+  const dependency = item.external_app;
+  const isDependencyUnavailable = dependency !== null && !dependency.ready;
+  const isSelectedDependencyUnavailable =
+    item.enabled && isDependencyUnavailable;
+  const isInactive = !item.enabled || isDependencyUnavailable;
+  const isInvalid = item.source === "custom" && item.skill.is_valid === false;
+  const isBuiltinUnavailable = item.source === "builtin" && !item.is_available;
+  let dependencyStatus: string | null = null;
+  if (dependency) {
+    if (!dependency.ready) {
+      dependencyStatus = dependency.enabled
+        ? item.enabled
+          ? t("skill.dependency.connectToUse", { app: dependency.name })
+          : t("skill.dependency.connectToEnable", { app: dependency.name })
+        : t("skill.dependency.appDisabled", { app: dependency.name });
+    } else {
+      dependencyStatus =
+        !item.enabled && hasEnabledNameConflict
+          ? t("skill.dependency.nameConflict")
+          : t("skill.dependency.usesApp", { app: dependency.name });
+    }
+  }
+
+  let tooltip: string | undefined;
+  if (isInvalid) {
+    tooltip = t("skill.tooltips.invalid");
+  } else if (isBuiltinUnavailable) {
+    tooltip = t("skill.tooltips.unavailable");
+  } else if (isDependencyUnavailable && dependency) {
+    tooltip = dependency.enabled
+      ? t("skill.tooltips.connectApp", { app: dependency.name })
+      : t("skill.tooltips.appDisabled", { app: dependency.name });
+  }
+  const canEdit =
+    item.source === "custom" &&
+    (item.skill.user_permission === "OWNER" ||
+      item.skill.user_permission === "EDITOR");
+
+  const handleEditClick = (event: MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (item.source === "custom") {
+      onEdit?.(item);
+    }
+  };
+
+  const handleEnabledChange = (enabled: boolean) => {
+    onEnabledChange?.(item, enabled);
+  };
+
+  const toggleAriaLabel = dependency
+    ? item.enabled
+      ? t("skill.toggle.disableForApp.ariaLabel", {
+          name: item.name,
+          app: dependency.name,
+        })
+      : t("skill.toggle.enableForApp.ariaLabel", {
+          name: item.name,
+          app: dependency.name,
+        })
+    : item.enabled
+      ? t("skill.toggle.disable.ariaLabel", { name: item.name })
+      : t("skill.toggle.enable.ariaLabel", { name: item.name });
 
   return (
-    <Interactive.Simple onClick={handleClick} group="group/SkillCard">
+    <Tooltip tooltip={tooltip} side="top">
       <Card
-        padding={0}
-        gap={0}
-        height="full"
-        className={
-          isDisabled ? "radial-00 opacity-50" : "radial-00 hover:shadow-box-00"
+        onClick={handleClick}
+        className="group/SkillCard cursor-pointer"
+        disabled={
+          isInvalid ||
+          isBuiltinUnavailable ||
+          (isDependencyUnavailable && !item.enabled)
         }
+        color={isInactive ? "transparent" : "background-tint-00"}
+        border="solid"
+        rounding={4}
+        padding={0}
+        height="full"
       >
-        <div className="flex self-stretch h-24">
-          <CardItemLayout
-            icon={SvgBlocks}
-            title={item.name}
-            description={item.description}
-          />
-        </div>
-
-        <div className="bg-background-tint-01 p-1 flex flex-row items-center justify-between w-full">
-          <div className="py-1 px-2 min-w-0 flex-1">
-            <Content
-              icon={SvgUser}
-              title={authorTitle}
-              sizePreset="secondary"
-              variant="body"
-              color="muted"
-            />
-          </div>
-          <div className="p-0.5 pr-1.5 flex items-center gap-1">
-            {item.source === "custom" && item.is_personal && (
-              <div
-                className="flex items-center gap-0.5"
-                onClick={(event) => event.stopPropagation()}
+        <Section
+          height={6}
+          gap={1}
+          padding={1}
+          alignItems="stretch"
+          justifyContent="start"
+          className={cn(isSelectedDependencyUnavailable && "opacity-50")}
+        >
+          <Section
+            flexDirection="row"
+            justifyContent="between"
+            height="auto"
+            gap={1}
+          >
+            <Section
+              flexDirection="row"
+              height="auto"
+              justifyContent="start"
+              gap={0}
+              width="auto"
+            >
+              {selection && (
+                <Section
+                  width="auto"
+                  height="auto"
+                  padding={2}
+                  onClick={(event) => event.stopPropagation()}
+                >
+                  <InputCheckbox
+                    checked={selection.checked}
+                    disabled={selection.disabled}
+                    onCheckedChange={selection.onCheckedChange}
+                    aria-label={skillCopy("bulk.selectSkill", {
+                      name: item.name,
+                    })}
+                  />
+                </Section>
+              )}
+              <Button
+                prominence="internal"
+                icon={selection ? undefined : SvgBlocks}
+                aria-label={item.name}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  handleClick();
+                }}
               >
-                {onToggleEnabled && (
-                  <Switch
-                    checked={item.enabled !== false}
-                    disabled={busy}
-                    onCheckedChange={(checked) =>
-                      onToggleEnabled(item, checked)
-                    }
-                  />
-                )}
-                {onReplaceBundle && (
+                {item.name}
+              </Button>
+            </Section>
+            {item.source === "custom" && canEdit && !selection?.checked ? (
+              <Section
+                flexDirection="row"
+                justifyContent="start"
+                width="fit"
+                height="auto"
+                gap={1}
+                className="opacity-0 transition-opacity group-hover/SkillCard:opacity-100 group-focus-within/SkillCard:opacity-100 no-hover:opacity-100"
+              >
+                {onShare && (
                   <Button
-                    prominence="tertiary"
+                    prominence="secondary"
                     size="sm"
-                    icon={SvgUploadCloud}
-                    tooltip="Replace bundle"
-                    disabled={busy}
-                    onClick={() => onReplaceBundle(item)}
+                    icon={SvgShare}
+                    tooltip={skillCopy("editor.management.sharing.edit.label")}
+                    aria-label={skillCopy(
+                      "editor.management.sharing.edit.label"
+                    )}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onShare(item);
+                    }}
                   />
                 )}
-                {onDelete && (
+                <Button
+                  prominence="secondary"
+                  size="sm"
+                  icon={SvgEdit}
+                  tooltip={t("skill.edit.tooltip")}
+                  aria-label={t("skill.edit.tooltip")}
+                  onClick={handleEditClick}
+                />
+                {onDelete && (!isRequired || isAdmin) && (
                   <Button
-                    prominence="tertiary"
+                    prominence="secondary"
                     variant="danger"
                     size="sm"
                     icon={SvgTrash}
-                    tooltip="Delete skill"
-                    disabled={busy}
-                    onClick={() => onDelete(item)}
+                    tooltip={skillCopy("editor.delete.button.label")}
+                    aria-label={skillCopy("editor.delete.button.label")}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onDelete(item);
+                    }}
                   />
                 )}
-              </div>
+              </Section>
+            ) : undefined}
+          </Section>
+          <Section padding={2} gap={0} height="auto" alignItems="stretch">
+            <Text
+              font="secondary-body"
+              color="text-03"
+              maxLines={2}
+              wordWrap="wrap-break-word"
+            >
+              {isInvalid ? t("skill.invalid.description") : item.description}
+            </Text>
+          </Section>
+        </Section>
+
+        <Section
+          flexDirection="row"
+          height="auto"
+          justifyContent="between"
+          padding={1}
+          gap={0}
+          className="bg-background-tint-01"
+        >
+          <Section
+            height="auto"
+            width="auto"
+            padding={1}
+            className="min-w-0 flex-1"
+          >
+            <Content
+              font="secondary-body"
+              icon={dependency ? SvgPlug : SvgUser}
+              title={dependencyStatus ?? authorTitle}
+              titleColor="text-03"
+            />
+          </Section>
+          <Section
+            flexDirection="row"
+            height="auto"
+            width="auto"
+            padding={0.5}
+            gap={1}
+            className="me-1"
+          >
+            {isRequired && (
+              <Badge
+                title={skillCopy("modals.share.installation.required")}
+                color="info"
+                tooltip={t("skill.tags.required.tooltip")}
+              />
+            )}
+            {item.can_toggle && (
+              <Section
+                width="auto"
+                height="auto"
+                role="presentation"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <InputSwitch
+                  checked={item.enabled}
+                  onCheckedChange={handleEnabledChange}
+                  disabled={enablementPending || isInvalid}
+                  aria-label={toggleAriaLabel}
+                />
+              </Section>
             )}
             {item.source === "builtin" ? (
               item.is_available ? (
-                <Tag title="Built-in" color="blue" />
+                <Badge title={t("skill.tags.builtin.label")} color="info" />
               ) : (
-                <Tag
-                  title={
-                    item.unavailable_reason
-                      ? `Unavailable — ${item.unavailable_reason}`
-                      : "Unavailable"
-                  }
-                  color="amber"
+                <Badge
+                  title={t("skill.tags.unavailable.label")}
+                  color="pending"
                 />
               )
-            ) : item.is_personal ? (
-              <Tag title="Personal" color="purple" />
-            ) : (
-              <Tag title="Custom" color="gray" />
+            ) : isInvalid ? (
+              <Badge title={t("skill.tags.invalid.label")} color="pending" />
+            ) : dependency ? (
+              <Badge title={t("skill.tags.appSkill.label")} color="info" />
+            ) : null}
+            {item.source === "custom" && (
+              <Badge
+                title={t(
+                  item.skill.public_permission !== null
+                    ? "skill.tags.organization.label"
+                    : item.skill.is_personal
+                      ? "skill.tags.personal.label"
+                      : "skill.tags.shared.label"
+                )}
+                color={item.skill.is_personal ? "default" : "info"}
+              />
             )}
-          </div>
-        </div>
+          </Section>
+        </Section>
       </Card>
-    </Interactive.Simple>
+    </Tooltip>
   );
 }

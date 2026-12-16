@@ -1,8 +1,8 @@
 "use client";
 
 import React from "react";
-import { toast } from "@/hooks/useToast";
-import { ChatSession } from "@/app/app/interfaces";
+import { toast } from "@opal/layouts";
+import { ChatSession } from "@/app/app/types";
 import { DEFAULT_AGENT_ID } from "@/lib/constants";
 import { LOCAL_STORAGE_KEYS } from "@/lib/sidebar/constants";
 

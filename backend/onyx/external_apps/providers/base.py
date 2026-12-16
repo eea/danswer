@@ -1,16 +1,16 @@
 from abc import ABC
-from abc import abstractmethod
 from collections.abc import Mapping
-from typing import Any
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import requests
-from pydantic import BaseModel
-from pydantic import ConfigDict
+from pydantic import BaseModel, ConfigDict
 
 from onyx.db.enums import ExternalAppType
+from onyx.error_handling.error_codes import OnyxErrorCode
+from onyx.error_handling.exceptions import OnyxError
 from onyx.external_apps.presentation.payload_decoders import PayloadDecoder
 from onyx.external_apps.providers.actions import EndpointSpec
+from onyx.oauth.protocol import build_authorization_code_token_body
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
@@ -55,6 +55,23 @@ def token_response_error(http_response: requests.Response, body: Any) -> str | N
     return None
 
 
+def parse_granted_scopes(raw: object) -> list[str] | None:
+    """Normalise a granted-scope signal (delimited string or list) into a scope
+    list. Returns ``None`` — never ``[]`` — for an absent/empty signal, so
+    callers record "grant unknown" rather than an (impossible) empty grant.
+    """
+    if isinstance(raw, str):
+        # Space- or comma-delimited (RFC 6749 §3.3; GitHub/Slack), incl. mixed
+        # forms like "repo, gist" — normalise to spaces so split() handles all.
+        parts: list[str] = raw.replace(",", " ").split()
+    elif isinstance(raw, list):
+        parts = [str(scope) for scope in raw]
+    else:
+        return None
+    scopes = [stripped for part in parts if (stripped := part.strip())]
+    return scopes or None
+
+
 class OrgCredentialField(BaseModel):
     """One credential field the admin must fill in when configuring a
     built-in provider (e.g. OAuth client_id, client_secret)."""
@@ -70,7 +87,11 @@ class OrgCredentialField(BaseModel):
 class OAuthFlowSpec(BaseModel):
     """Initial-grant OAuth 2.0 parameters for a provider. Consumed by the
     External-App OAuth routes to build the authorize URL and exchange the
-    code for a token."""
+    code for a token.
+
+    ``authorize_url`` and ``token_url`` may carry ``{placeholder}`` fields for a
+    per-account provider, so read them through
+    :meth:`OAuthExternalAppProvider.resolve_oauth_flow`, not off the spec."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -80,7 +101,15 @@ class OAuthFlowSpec(BaseModel):
     # The query param the `scope` value rides under. Slack uses `user_scope`
     # to request user-acting tokens; without it Slack assumes bot scopes.
     scope_param: str
+    # Space-joined scopes requested as optional. Providers that honor them
+    # (e.g. HubSpot) drop any the account can't grant rather than failing the
+    # whole authorize page, so writes don't lock out read-only tiers. Empty
+    # means the param is omitted.
+    optional_scope: str = ""
+    # The query param `optional_scope` rides under, mirroring `scope_param`.
+    optional_scope_param: str = "optional_scope"
     extra_authorize_params: dict[str, str] = {}
+    supports_pkce: bool = False
 
 
 class AdminDescriptorSpec(BaseModel):
@@ -90,7 +119,6 @@ class AdminDescriptorSpec(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    description: str
     upstream_url_patterns: list[str]
     auth_template: dict[str, str]
     required_org_credential_fields: list[OrgCredentialField]
@@ -117,6 +145,25 @@ class OAuthProviderSpec(ProviderSpec):
     OAuth 2.0 flow. Paired with :class:`OAuthExternalAppProvider`."""
 
     oauth: OAuthFlowSpec
+
+
+class TokenExchangeRequest(BaseModel):
+    """The authorization-code token-exchange POST, built by the provider so a
+    divergent provider can override how client credentials and the grant ride
+    on the request. The default is RFC-6749 form-encoded creds in the body;
+    Notion, for example, needs HTTP Basic client auth plus a JSON body. The
+    OAuth callback route consumes this without knowing any provider specifics.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    headers: dict[str, str]
+    body: dict[str, Any]
+    # How ``body`` is encoded on the wire: JSON (``requests.post(json=...)``)
+    # when True, RFC-6749 form-encoded (``data=...``) when False. The callback
+    # route maps this to exactly one of `data`/`json` so `requests` never sees
+    # both (which would silently drop the form body in favour of JSON).
+    json_encoded: bool = False
 
 
 class ExternalAppProvider(ABC):
@@ -150,6 +197,27 @@ class ExternalAppProvider(ABC):
     def payload_decoders(self) -> Mapping[str, PayloadDecoder]:
         """Display decoders for this provider's request bodies, keyed by
         ``action_type``. Empty by default; override to register decoders."""
+        return {}
+
+    def resolve_upstream_url_patterns(
+        self,
+        org_credentials: Mapping[str, str],  # noqa: ARG002 — used by overrides
+        submitted: list[str],
+    ) -> list[str]:
+        """Resolve account-specific hosts; fixed-host providers keep submitted patterns."""
+        return submitted
+
+    def skill_template_values(
+        self,
+        org_credentials: Mapping[str, str],  # noqa: ARG002 — used by overrides
+    ) -> dict[str, str]:
+        """Values substituted into this provider's ``SKILL.md.template`` as
+        ``{{APP:<key>}}``. Empty unless the skill needs something only Onyx
+        knows (Zendesk's account base URL, the Slack cloud).
+
+        The rendered SKILL.md ships to the sandbox, so never return a secret;
+        ``org_credentials`` holds only the provider's non-secret fields. May
+        raise ``OnyxError(INVALID_INPUT)`` on a malformed value."""
         return {}
 
 
@@ -211,7 +279,8 @@ class OnyxManagedExtApp(ExternalAppProvider, abstract=True):
 
 class OAuthExternalAppProvider(ExternalAppProvider, abstract=True):
     """A provider whose users authenticate via OAuth 2.0. Subclasses supply an
-    :class:`OAuthProviderSpec` and implement :meth:`extract_credentials`.
+    :class:`OAuthProviderSpec`. Override :meth:`extract_credentials` for a
+    nonstandard token response.
 
     :meth:`refresh_credentials` is a template method: a divergent provider
     overrides one hook (`build_refresh_request`, `classify_token_response`) or
@@ -230,12 +299,75 @@ class OAuthExternalAppProvider(ExternalAppProvider, abstract=True):
     # (RFC 6749 §5.2).
     terminal_refresh_errors: ClassVar[frozenset[str]] = frozenset({"invalid_grant"})
 
-    @abstractmethod
+    # Mirrors ``TokenExchangeRequest.json_encoded``, for the refresh POST.
+    refresh_json_encoded: ClassVar[bool] = False
+
+    def resolve_oauth_flow(
+        self,
+        org_credentials: Mapping[str, str],  # noqa: ARG002 — used by overrides
+    ) -> OAuthFlowSpec:
+        """Resolve account-specific URLs while preserving the provider's OAuth settings."""
+        return self.spec.oauth
+
     def extract_credentials(self, response_data: dict[str, Any]) -> dict[str, Any]:
-        """Map a successful token response (initial grant *or* refresh) to the
-        credentials to persist for the user (e.g. pull the user access token out
-        of Slack's nested ``authed_user``). Raise ``OnyxError`` if the expected
-        token is absent."""
+        """Map standard OAuth token fields for both initial grants and refreshes.
+
+        Override for provider-specific fields or nested tokens such as Slack's.
+        Omit absent refresh fields so refresh merging preserves stored values.
+        """
+        access_token = response_data.get("access_token")
+        if not access_token:
+            raise OnyxError(
+                OnyxErrorCode.BAD_GATEWAY,
+                f"{self.spec.app_name} OAuth response did not contain an access token.",
+            )
+        credentials: dict[str, Any] = {
+            "access_token": access_token,
+            "token_type": response_data.get("token_type"),
+            "scope": response_data.get("scope"),
+        }
+        for key in ("refresh_token", "expires_in"):
+            if response_data.get(key):
+                credentials[key] = response_data[key]
+        return credentials
+
+    def extract_granted_scopes(self, response_data: dict[str, Any]) -> list[str] | None:
+        """The scopes the user granted, from the connect-time token response, or
+        ``None`` when the provider gives no authoritative signal.
+
+        Default reads the RFC 6749 §3.3 ``scope`` field. Override for providers
+        that nest it (Slack) or require a separate lookup (HubSpot).
+        """
+        return parse_granted_scopes(response_data.get("scope"))
+
+    # --- Initial-grant token exchange (override for divergent client auth) ---
+
+    def build_token_exchange_request(
+        self,
+        code: str,
+        client_id: str,
+        client_secret: str,
+        redirect_uri: str,
+        *,
+        code_verifier: str | None = None,
+    ) -> TokenExchangeRequest:
+        """Build the authorization-code → token exchange POST. The default sends
+        RFC-6749 form-encoded client credentials in the body. Override for a
+        provider that requires HTTP Basic client auth and/or a JSON body (e.g.
+        Notion)."""
+        return TokenExchangeRequest(
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+            body=build_authorization_code_token_body(
+                code=code,
+                client_id=client_id,
+                client_secret=client_secret,
+                redirect_uri=redirect_uri,
+                code_verifier=code_verifier,
+            ),
+        )
 
     # --- Refresh template method (override a hook below, not this) ---
 
@@ -244,12 +376,15 @@ class OAuthExternalAppProvider(ExternalAppProvider, abstract=True):
         stored: dict[str, Any],
         client_id: str,
         client_secret: str,
+        *,
+        token_url: str,
     ) -> dict[str, Any]:
         """Exchange the stored refresh token for a fresh access token (RFC-6749).
 
         Clockless (the caller stamps ``expires_at``), mirroring
         :meth:`extract_credentials`. Override `build_refresh_request` /
-        `classify_token_response` for a divergent provider.
+        `classify_token_response` for a divergent provider. ``token_url``
+        comes from :meth:`resolve_oauth_flow` for a per-account provider.
 
         Raises:
             TokenRefreshTerminalError: the grant is dead (reconnect required).
@@ -261,18 +396,24 @@ class OAuthExternalAppProvider(ExternalAppProvider, abstract=True):
                 "No refresh token stored; the user must reconnect."
             )
 
+        body = self.build_refresh_request(refresh_token, client_id, client_secret)
+        json_encoded = self.refresh_json_encoded
         try:
             response = requests.post(
-                self.spec.oauth.token_url,
+                token_url,
                 # Ask for JSON so providers that default to form-encoded
                 # refresh responses (e.g. GitHub) still parse via response.json().
                 headers={
-                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Content-Type": (
+                        "application/json"
+                        if json_encoded
+                        else "application/x-www-form-urlencoded"
+                    ),
                     "Accept": "application/json",
                 },
-                data=self.build_refresh_request(
-                    refresh_token, client_id, client_secret
-                ),
+                # Exactly one of data/json, or `requests` drops the form body.
+                data=None if json_encoded else body,
+                json=body if json_encoded else None,
                 timeout=self.refresh_http_timeout_seconds,
             )
         except requests.RequestException as exc:
@@ -309,9 +450,10 @@ class OAuthExternalAppProvider(ExternalAppProvider, abstract=True):
 
     def build_refresh_request(
         self, refresh_token: str, client_id: str, client_secret: str
-    ) -> dict[str, str]:
-        """The refresh POST form body. Override to add provider-specific params
-        (scope, resource, audience, …) or change the grant."""
+    ) -> dict[str, Any]:
+        """The refresh POST body. Override to add provider-specific params
+        (scope, resource, audience, …) or change the grant. Same value-typing
+        rule as :class:`TokenExchangeRequest.body`."""
         return {
             "grant_type": "refresh_token",
             "client_id": client_id,

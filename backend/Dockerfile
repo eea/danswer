@@ -9,7 +9,7 @@
 # pull-through cache (<account>.dkr.ecr.us-east-2.amazonaws.com/docker-hub) to avoid Docker
 # Hub rate limits. Declared before the first FROM so it applies to every base image below.
 ARG BASE_IMAGE_REGISTRY=docker.io
-FROM ${BASE_IMAGE_REGISTRY}/library/python:3.13-slim@sha256:b04b5d7233d2ad9c379e22ea8927cd1378cd15c60d4ef876c065b25ea8fb3bf3 AS builder
+FROM ${BASE_IMAGE_REGISTRY}/library/python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.11.25@sha256:1e3808aa9023d0980e7c15b1fa7c1ac16ff35925780cf5c459858b2d693f01a9 /uv /uvx /bin/
 
@@ -20,7 +20,6 @@ RUN apt-get update && \
     apt-get install -y \
         cmake \
         curl \
-        zip \
         ca-certificates \
         libgnutls30 \
         libblkid1 \
@@ -41,7 +40,11 @@ COPY ./requirements/ee.txt /tmp/ee-requirements.txt
 # without re-resolving. It is also required, not just an optimization: mitmproxy pins tight
 # transitive caps (e.g. hyperframe<=6.0.1) that are only loosened by [tool.uv] override-dependencies
 # in pyproject.toml, which is absent from this build context — a resolving install would fail.
-RUN uv pip install --system --no-cache-dir --no-deps --require-hashes \
+RUN --mount=type=secret,id=build_ca_bundle \
+    if [ -f /run/secrets/build_ca_bundle ]; then \
+        export SSL_CERT_FILE=/run/secrets/build_ca_bundle; \
+    fi && \
+    uv pip install --system --no-cache-dir --no-deps --require-hashes \
         -r /tmp/requirements.txt \
         -r /tmp/ee-requirements.txt && \
     # https://github.com/tornadoweb/tornado/issues/3107
@@ -55,7 +58,76 @@ RUN uv pip install --system --no-cache-dir --no-deps --require-hashes \
 # The actual shipped image. Installs only runtime system libraries and copies the already-built
 # Python packages from the builder stage.
 ####################################################################################################
-FROM ${BASE_IMAGE_REGISTRY}/library/python:3.13-slim@sha256:b04b5d7233d2ad9c379e22ea8927cd1378cd15c60d4ef876c065b25ea8fb3bf3 AS runtime
+FROM ${BASE_IMAGE_REGISTRY}/library/python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS os
+
+# Install runtime system dependencies only (no build toolchain). This stage is
+# everything the shipped image holds outside the lockfiles, so the audit gate
+# builds and scans it on its own before the full build.
+# ca-certificates for HTTPS
+# libxmlsec1-openssl is the runtime counterpart to the build-time libxmlsec1-dev
+# libatomic1 is needed by the Node.js binary that the playwright driver runs
+# Interactive debugging tools (curl, vim, nano, psql, ps) are deliberately absent to keep the
+# shipped image minimal; they live in the dev stage below, published with a -dev tag suffix.
+# EEA: upgrade base packages (libc6, openssl, zlib, sqlite3, pcre2, etc.) to patch CVEs.
+# EEA: tini is PID 1 (see ENTRYPOINT) so zombie playwright/chromium processes get reaped.
+RUN apt-get update && \
+    apt-get upgrade -y && \
+    apt-get install -y \
+        ca-certificates \
+        tini \
+        libgnutls30 \
+        libblkid1 \
+        libmount1 \
+        libsmartcols1 \
+        libuuid1 \
+        libjemalloc2 \
+        libxmlsec1-openssl \
+        libatomic1 \
+        && \
+    rm -rf /var/lib/apt/lists/* && \
+    apt-get clean
+
+# Chromium's OS-level runtime libraries come from the locked playwright's own
+# list, so the stage installs that exact playwright (the builder's copy lands on
+# top of it later) and lets it pick the packages.
+#
+# perl-base is part of the base Python Debian image but not needed for Onyx functionality; it is
+# removed for CVE surface reduction (requires --allow-remove-essential). It must be removed AFTER the
+# first `playwright install-deps`, because the font/X11 packages that install-deps pulls in run perl
+# scripts in their dpkg configure step. The second `playwright install-deps` then restores any
+# chromium runtime libs (libnss3, libnspr4, etc.) that autoremove swept up in the cascade. The
+# runtime image stays perl-free from here on.
+RUN --mount=type=bind,source=requirements/default.txt,target=/requirements.txt \
+    --mount=type=secret,id=build_ca_bundle \
+    if [ -f /run/secrets/build_ca_bundle ]; then \
+        export PIP_CERT=/run/secrets/build_ca_bundle; \
+    fi && \
+    pip install --no-cache-dir --no-deps "playwright==$(sed -n 's/^playwright==\([^ \\]*\).*/\1/p' /requirements.txt)" && \
+    playwright install-deps chromium && \
+    apt-get remove -y --allow-remove-essential perl-base && \
+    apt-get autoremove -y && \
+    playwright install-deps chromium && \
+    rm -rf /var/lib/apt/lists/* && \
+    apt-get clean
+
+# The Chromium build used by Playwright ships outside the lockfiles and apt, so
+# it lives in this audited stage with a CycloneDX inventory next to it, in the
+# sandbox browser's format, for .github/scripts/audit-browser-sbom.sh.
+#
+# `--only-shell` installs the headless shell and skips the full headed Chromium build (~364 MB). Every
+# launch site in the backend passes headless=True with no channel, so Playwright picks the shell.
+# Remove the flag if a call site ever needs a headed browser or a branded channel.
+ENV PLAYWRIGHT_BROWSERS_PATH="/app/.cache/ms-playwright"
+RUN --mount=type=secret,id=build_ca_bundle \
+    if [ -f /run/secrets/build_ca_bundle ]; then \
+        export NODE_EXTRA_CA_CERTS=/run/secrets/build_ca_bundle; \
+    fi && \
+    playwright install --only-shell chromium && \
+    version="$("${PLAYWRIGHT_BROWSERS_PATH}"/chromium_headless_shell-*/chrome-*/chrome-headless-shell --version | grep -oE '[0-9]+(\.[0-9]+){3}')" && \
+    printf '{\n  "bomFormat": "CycloneDX",\n  "specVersion": "1.5",\n  "version": 1,\n  "components": [{\n    "type": "application",\n    "name": "chrome",\n    "version": "%s",\n    "cpe": "cpe:2.3:a:google:chrome:%s:*:*:*:*:*:*:*"\n  }]\n}\n' \
+        "${version}" "${version}" > "${PLAYWRIGHT_BROWSERS_PATH}/browser.cdx.json"
+
+FROM os AS runtime
 
 LABEL com.danswer.maintainer="founders@onyx.app"
 LABEL com.danswer.description="This image is the web/frontend container of Onyx which \
@@ -66,8 +138,7 @@ founders@onyx.app for more information. Please visit https://github.com/onyx-dot
 
 # DO_NOT_TRACK is used to disable telemetry for Unstructured
 ENV ONYX_RUNNING_IN_DOCKER="true" \
-    DO_NOT_TRACK="true" \
-    PLAYWRIGHT_BROWSERS_PATH="/app/.cache/ms-playwright"
+    DO_NOT_TRACK="true"
 
 # Create non-root user for security best practices
 RUN groupadd -g 1001 onyx && \
@@ -75,36 +146,6 @@ RUN groupadd -g 1001 onyx && \
     mkdir -p /var/log/onyx && \
     chmod 755 /var/log/onyx && \
     chown onyx:onyx /var/log/onyx
-
-# Install runtime system dependencies only (no build toolchain).
-# curl included just for users' convenience
-# zip for Vespa step further down
-# ca-certificates for HTTPS
-# libxmlsec1-openssl is the runtime counterpart to the build-time libxmlsec1-dev
-# postgresql-client for easy manual tests
-# procps so kubernetes exec sessions can use ps aux for debugging
-# Upgrade base packages (libc6, openssl, zlib, sqlite3, pcre2, etc.) to patch CVEs
-RUN apt-get update && \
-    apt-get upgrade -y && \
-    apt-get install -y \
-        curl \
-        zip \
-        ca-certificates \
-        libgnutls30 \
-        libblkid1 \
-        libmount1 \
-        libsmartcols1 \
-        libuuid1 \
-        nano \
-        vim \
-        procps \
-        tini \
-        libjemalloc2 \
-        libxmlsec1-openssl \
-        libatomic1 \
-        && \
-    rm -rf /var/lib/apt/lists/* && \
-    apt-get clean
 
 # Copy the compiled Python packages and only the console scripts our services launch (api server,
 # celery workers/beat, alembic migrations, supervisord, Playwright). Both stages share the same base
@@ -120,32 +161,32 @@ COPY --from=builder \
     /usr/local/bin/playwright \
     /usr/local/bin/
 
-# Install the Chromium browser used by Playwright and its OS-level runtime libraries. Must run after
-# the site-packages copy above so the playwright CLI is available.
-#
-# perl-base is part of the base Python Debian image but not needed for Onyx functionality; it is
-# removed for CVE surface reduction (requires --allow-remove-essential). It must be removed AFTER the
-# first `playwright install-deps`, because the font/X11 packages that install-deps pulls in run perl
-# scripts in their dpkg configure step. The second `playwright install-deps` then restores any
-# chromium runtime libs (libnss3, libnspr4, etc.) that autoremove swept up in the cascade.
-RUN ln -s /usr/local/bin/supervisord /usr/bin/supervisord && \
-    playwright install chromium && \
-    playwright install-deps chromium && \
-    apt-get remove -y --allow-remove-essential perl-base && \
-    apt-get autoremove -y && \
-    playwright install-deps chromium && \
-    # Re-install after autoremove: perl-base removal cascades through postgresql-client's
-    # perl dependency, sweeping it up. Install it here (post-autoremove) so it survives.
-    apt-get install -y postgresql-client && \
-    rm -rf /var/lib/apt/lists/* && \
-    apt-get clean
+RUN ln -s /usr/local/bin/supervisord /usr/bin/supervisord
 
 # Pre-downloading models for setups with limited egress
-RUN python -c "from tokenizers import Tokenizer; \
+RUN --mount=type=secret,id=build_ca_bundle \
+    if [ -f /run/secrets/build_ca_bundle ]; then \
+        export SSL_CERT_FILE=/run/secrets/build_ca_bundle HF_HUB_DISABLE_XET=1; \
+    fi && \
+    python -c "from tokenizers import Tokenizer; \
 Tokenizer.from_pretrained('nomic-ai/nomic-embed-text-v1')"
 
+# Tokenizer of the default self-hosted embedding model (nomic above stays the
+# default tokenizer). The API server loads it at hf_revision from
+# shared_configs/embedding_models.py, so the revision must match.
+RUN --mount=type=secret,id=build_ca_bundle \
+    if [ -f /run/secrets/build_ca_bundle ]; then \
+        export SSL_CERT_FILE=/run/secrets/build_ca_bundle HF_HUB_DISABLE_XET=1; \
+    fi && \
+    python -c "from tokenizers import Tokenizer; \
+Tokenizer.from_pretrained('ibm-granite/granite-embedding-97m-multilingual-r2', revision='835ad14087e140460703cf0fae09f97d469d65c2')"
+
 # Pre-downloading tiktoken for setups with limited egress
-RUN python -c "import tiktoken; \
+RUN --mount=type=secret,id=build_ca_bundle \
+    if [ -f /run/secrets/build_ca_bundle ]; then \
+        export REQUESTS_CA_BUNDLE=/run/secrets/build_ca_bundle; \
+    fi && \
+    python -c "import tiktoken; \
 tiktoken.get_encoding('cl100k_base')"
 
 # Set up application files
@@ -182,6 +223,13 @@ ENV PYTHONPATH=/app
 # Default ONYX_VERSION, typically overriden during builds by GitHub Actions.
 ARG ONYX_VERSION=0.0.0-dev
 ENV ONYX_VERSION=${ONYX_VERSION}
+# Git details of the build, set by GitHub Actions. Empty for local builds.
+ARG ONYX_COMMIT_SHA=
+ARG ONYX_COMMIT_DATE=
+ARG ONYX_GIT_REF=
+ENV ONYX_COMMIT_SHA=${ONYX_COMMIT_SHA} \
+    ONYX_COMMIT_DATE=${ONYX_COMMIT_DATE} \
+    ONYX_GIT_REF=${ONYX_GIT_REF}
 
 # Use jemalloc instead of glibc malloc to reduce memory fragmentation
 # in long-running Python processes (API server, Celery workers).
@@ -194,3 +242,28 @@ ENV LD_PRELOAD=libjemalloc.so.2
 # This container is used by api server and background which specify their own CMD
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["tail", "-f", "/dev/null"]
+
+
+####################################################################################################
+# Dev stage
+#
+# Superset of the runtime image, published with a -dev tag suffix (e.g. v1.2.3-dev, latest-dev).
+# Adds interactive debugging conveniences that are deliberately excluded from the shipped image:
+# curl for poking APIs, postgresql-client for manual DB inspection (pulls perl-base back in,
+# acceptable here), procps so `ps aux` works in exec sessions, and the nano/vim editors.
+#
+# NOTE: as the last stage this is the default build target; builds of the shipped image must pin
+# --target runtime (release and CI workflows and the docker-compose build blocks all do).
+####################################################################################################
+FROM runtime AS dev
+
+RUN apt-get update && \
+    apt-get install -y \
+        curl \
+        nano \
+        postgresql-client \
+        procps \
+        vim \
+        && \
+    rm -rf /var/lib/apt/lists/* && \
+    apt-get clean

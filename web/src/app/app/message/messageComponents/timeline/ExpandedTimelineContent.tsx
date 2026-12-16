@@ -1,8 +1,9 @@
 "use client";
 
 import React, { FunctionComponent, useMemo, useCallback } from "react";
+import { useTranslations } from "next-intl";
 import { StopReason } from "@/app/app/services/streamingModels";
-import { FullChatState } from "../interfaces";
+import { FullChatState } from "@/app/app/message/messageComponents/types";
 import { TurnGroup, TransformedStep } from "./transformers";
 import { SvgCheckCircle, SvgStopCircle } from "@opal/icons";
 import { IconProps } from "@opal/types";
@@ -76,6 +77,8 @@ const TimelineStep = React.memo(function TimelineStep({
   return (
     <TimelineRendererComponent
       packets={step.packets}
+      nestedCalls={step.nestedCalls}
+      streamPackets={step.streamPackets}
       chatState={chatState}
       animate={!stopPacketSeen}
       stopPacketSeen={stopPacketSeen}
@@ -116,6 +119,8 @@ export const ExpandedTimelineContent = React.memo(
     showStoppedStep,
     hasDoneIndicator,
   }: ExpandedTimelineContentProps) {
+    const t = useTranslations("chat.messages.timeline");
+
     return (
       <div className="w-full">
         {turnGroups.map((turnGroup, turnIdx) => {
@@ -169,7 +174,7 @@ export const ExpandedTimelineContent = React.memo(
         {showDoneStep && (
           <StepContainer
             stepIcon={SvgCheckCircle}
-            header="Done"
+            header={t("doneStep.header")}
             isLastStep={true}
             isFirstStep={false}
           >
@@ -181,7 +186,7 @@ export const ExpandedTimelineContent = React.memo(
         {showStoppedStep && (
           <StepContainer
             stepIcon={SvgStopCircle}
-            header="Stopped"
+            header={t("stoppedStep.header")}
             isLastStep={true}
             isFirstStep={false}
           >

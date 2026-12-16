@@ -4,10 +4,9 @@
 External-app providers are *built-in skills* created on demand: their ``Skill``
 row carries a ``built_in_skill_id`` (e.g. ``slack``) so it renders through the
 exact same disk-backed path as a seeded built-in — there is no external-app
-special case in the push pipeline. These tests verify that an authenticated,
-enabled provider delivers its on-disk content under its stable directory, and
-that the gate (``list_skills_for_sandbox_injection``: enabled + per-user
-credential completeness) keeps content out otherwise.
+special case in the push pipeline. These tests verify that an authenticated
+provider delivers its on-disk content under its stable directory, and the USE
+access policy keeps content out when credentials are incomplete.
 
 Uses the real Slack provider directory on disk so the wiring
 (``built_in_skill_id -> source dir``) is exercised end to end. The DB-layer
@@ -18,33 +17,35 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from onyx.db.enums import EndpointPolicy
-from onyx.db.enums import ExternalAppType
-from onyx.db.models import Skill
-from onyx.db.models import User
+from onyx.db.enums import ActionPolicy, ExternalAppType
+from onyx.db.models import Skill, User
 from onyx.external_apps.providers.slack import SlackAction
+from onyx.external_apps.providers.zendesk import ZendeskAction
+from onyx.server.features.skill.response_helpers import skill_preview_response
 from onyx.skills.built_in import SLACK
+from onyx.skills.bundle import strip_skill_md_frontmatter
 from onyx.skills.push import build_skills_fileset_for_user
-from tests.external_dependency_unit.craft.db_helpers import make_external_app
-from tests.external_dependency_unit.craft.db_helpers import make_user
-from tests.external_dependency_unit.craft.db_helpers import make_user_credential
-from tests.external_dependency_unit.craft.db_helpers import reset_built_in_skill_row
+from tests.external_dependency_unit.craft.db_helpers import (
+    make_external_app,
+    make_user,
+    make_user_credential,
+    reset_built_in_skill_row,
+)
 
 # Slack ships on-disk skill content; require a single user-supplied key.
 _AUTH_TEMPLATE = {"Authorization": "Bearer {token}"}
 _FULL_CREDS = {"token": "xoxp-test"}
-_SLACK_ID = SLACK.built_in_skill_id  # == slug == on-disk dir ("slack")
+_SLACK_ID = SLACK.built_in_skill_id  # Also the skill name and on-disk directory.
 
 
-def _slack_skill(db_session: Session, *, enabled: bool = True) -> Skill:
-    """A built-in Slack skill row (slug == built_in_skill_id), mirroring what
+def _slack_skill(db_session: Session) -> Skill:
+    """A built-in Slack skill row (name == built_in_skill_id), mirroring what
     ``create_external_app`` makes for a connected Slack app. ``reset_*`` keeps
     it independent of the migration-seeded built-in rows."""
     return reset_built_in_skill_row(
         db_session,
         built_in_skill_id=_SLACK_ID,
         is_public=True,
-        enabled=enabled,
     )
 
 
@@ -106,7 +107,7 @@ def test_denied_action_listed_as_unavailable(
         skill=skill,
         app_type=ExternalAppType.SLACK,
         auth_template=_AUTH_TEMPLATE,
-        action_policies={SlackAction.MESSAGES_WRITE.value: EndpointPolicy.DENY},
+        action_policies={SlackAction.MESSAGES_WRITE.value: ActionPolicy.DENY},
     )
     make_user_credential(db_session, app=app, user=user, user_credentials=_FULL_CREDS)
     db_session.commit()
@@ -148,21 +149,37 @@ def test_no_disabled_actions_omits_section(
     assert "unavailable and should not be attempted" not in rendered
 
 
-def test_disabled_provider_delivers_nothing_even_when_authenticated(
+def test_zendesk_push_and_preview_share_account_and_action_policy(
     db_session: Session,
-    test_user: User,  # noqa: ARG001
+    test_user: User,
 ) -> None:
-    user = make_user(db_session)
-    skill = _slack_skill(db_session, enabled=False)
+    skill = reset_built_in_skill_row(
+        db_session, built_in_skill_id="zendesk", is_public=True
+    )
     app = make_external_app(
         db_session,
         skill=skill,
-        app_type=ExternalAppType.SLACK,
-        auth_template=_AUTH_TEMPLATE,
+        app_type=ExternalAppType.ZENDESK,
+        auth_template={"Authorization": "Bearer {access_token}"},
+        organization_credentials={"subdomain": "acme"},
+        action_policies={ZendeskAction.TICKETS_UPDATE.value: ActionPolicy.DENY},
     )
-    make_user_credential(db_session, app=app, user=user, user_credentials=_FULL_CREDS)
+    make_user_credential(
+        db_session,
+        app=app,
+        user=test_user,
+        user_credentials={"access_token": "test-token"},
+    )
     db_session.commit()
 
-    files = build_skills_fileset_for_user(user, db_session)
+    files = build_skills_fileset_for_user(test_user, db_session)
+    preview = skill_preview_response(skill, test_user, db_session)
+    instructions = strip_skill_md_frontmatter(files["zendesk/SKILL.md"].decode())
 
-    assert not _has_slack_content(files)
+    assert preview.instructions_markdown == instructions
+    assert "https://acme.zendesk.com" in instructions
+    assert "- Update a ticket" in instructions
+    assert "{{" not in instructions
+    assert files["zendesk/account.txt"].decode().strip() == "https://acme.zendesk.com"
+    assert "zendesk/zendesk_api.py" in files
+    assert not any(name.endswith(".template") for name in files)

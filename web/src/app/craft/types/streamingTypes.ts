@@ -4,46 +4,7 @@
 
 export type SharingScope = "private" | "public_org";
 
-export type SessionOrigin = "INTERACTIVE" | "SCHEDULED";
-
-// =============================================================================
-// Session Error Constants
-// =============================================================================
-
-export const SessionErrorCode = {
-  RATE_LIMIT_EXCEEDED: "RATE_LIMIT_EXCEEDED",
-} as const;
-
-export type SessionErrorCode =
-  (typeof SessionErrorCode)[keyof typeof SessionErrorCode];
-
-// =============================================================================
-// Usage Limits Types
-// =============================================================================
-
-export type LimitType = "weekly" | "total";
-
-export interface UsageLimits {
-  /** Whether the user has reached their limit */
-  isLimited: boolean;
-  /** Type of limit period: "weekly" for paid, "total" for free */
-  limitType: LimitType;
-  /** Number of messages used in current period */
-  messagesUsed: number;
-  /** Maximum messages allowed in the period */
-  limit: number;
-  /** For weekly limits: timestamp when the limit resets (null for total limits) */
-  resetTimestamp: Date | null;
-}
-
-// API response shape (snake_case from backend)
-export interface ApiUsageLimitsResponse {
-  is_limited: boolean;
-  limit_type: LimitType;
-  messages_used: number;
-  limit: number;
-  reset_timestamp: string | null;
-}
+export type SessionOrigin = "INTERACTIVE" | "SCHEDULED" | "SLACK";
 
 // =============================================================================
 // Artifact & Message Types
@@ -77,48 +38,15 @@ export interface BuildMessage {
   content: string;
   timestamp: Date;
   turn_index?: number;
+  attachments?: BuildMessageAttachment[];
   /** Structured sandbox event data (tool calls, thinking, plans) */
   message_metadata?: Record<string, any> | null;
 }
 
-// =============================================================================
-// Tool Call Types (for tracking agent tool usage)
-// =============================================================================
-
-export type ToolCallStatus =
-  | "pending"
-  | "in_progress"
-  | "completed"
-  | "failed"
-  | "cancelled";
-
-export interface ToolCall {
-  /** Unique ID for this tool call */
-  id: string;
-  /** Tool kind/category (e.g., "edit", "execute", "other") */
-  kind: string;
-  /** Tool name (e.g., "write", "bash", "ls") */
+export interface BuildMessageAttachment {
   name: string;
-  /** Human-readable title */
-  title: string;
-  /** Current status */
-  status: ToolCallStatus;
-  /** Tool input parameters */
-  input?: Record<string, unknown>;
-  /** Raw input from sandbox (complete command/parameters) */
-  raw_input?: Record<string, any> | null;
-  /** Raw output from sandbox (complete result) */
-  raw_output?: Record<string, any> | null;
-  /** Content block from sandbox (description text) */
-  content?: any | null;
-  /** Result content (when completed) */
-  result?: string;
-  /** Error message (when failed) */
-  error?: string;
-  /** When the tool call started */
-  startedAt: Date;
-  /** When the tool call finished */
-  finishedAt?: Date;
+  path: string;
+  mimeType: string;
 }
 
 export type SessionStatus =
@@ -147,35 +75,44 @@ export interface SessionHistoryItem {
 // API Response Types
 // =============================================================================
 
+export type ApiSandboxStatus =
+  | "provisioning"
+  | "running"
+  | "sleeping"
+  | "terminated"
+  | "failed";
+
 export interface ApiSandboxResponse {
   id: string;
-  status:
-    | "provisioning"
-    | "running"
-    | "idle"
-    | "sleeping"
-    | "terminated"
-    | "failed"
-    | "restoring"; // Frontend-only: set during snapshot restore
+  status: ApiSandboxStatus;
   container_id: string | null;
   created_at: string;
   last_heartbeat: string | null;
-  nextjs_port: number | null;
+}
+
+export interface ApiSandboxStatusResponse {
+  status: ApiSandboxStatus | null;
 }
 
 export interface ApiSessionResponse {
   id: string;
   user_id: string | null;
   name: string | null;
-  status: "active" | "idle" | "archived";
+  status: "initializing" | "active" | "idle" | "failed";
   created_at: string;
   last_activity_at: string;
+  nextjs_port: number | null;
   sandbox: ApiSandboxResponse | null;
   artifacts: ApiArtifactResponse[];
   sharing_scope: SharingScope;
   origin: SessionOrigin;
   agent_provider: string | null;
   agent_model: string | null;
+  skills_stale: boolean;
+}
+
+export interface ApiSessionSkillsState {
+  skills_stale: boolean;
 }
 
 export interface ApiDetailedSessionResponse extends ApiSessionResponse {
@@ -204,6 +141,11 @@ export interface ApiInteractiveTurnResponse {
   session_id: string;
   status: InteractiveTurnStatus;
   turn_index: number;
+  error_detail?: string | null;
+}
+
+export interface CompletedInteractiveTurn extends ApiInteractiveTurnResponse {
+  status: "SUCCEEDED" | "FAILED" | "CANCELLED";
 }
 
 export interface ApiArtifactResponse {
@@ -218,11 +160,34 @@ export interface ApiArtifactResponse {
 }
 
 export interface ApiWebappInfoResponse {
-  has_webapp: boolean;
+  has_webapp: boolean | null;
   webapp_url: string | null;
   status: string;
   ready: boolean;
   sharing_scope: SharingScope;
+}
+
+export interface OutputFile {
+  path: string;
+  revision: string;
+  size: number;
+}
+
+export interface OutputCard {
+  id: string;
+  kind: "file" | "app";
+  path: string;
+  name: string;
+  turn_index: number;
+  revision: number;
+  size_bytes: number | null;
+  deleted: boolean;
+  viewed_revision: number | null;
+}
+
+export interface OutputInventory {
+  files: OutputFile[];
+  complete: boolean;
 }
 
 export interface FileSystemEntry {
@@ -236,6 +201,19 @@ export interface FileSystemEntry {
 export interface DirectoryListing {
   path: string;
   entries: FileSystemEntry[];
+}
+
+// =============================================================================
+// Client Runtime Types
+// =============================================================================
+
+export type SandboxRuntimeStatus = ApiSandboxStatus | "restoring";
+
+export interface SandboxRuntimeState extends Omit<
+  ApiSandboxResponse,
+  "status"
+> {
+  status: SandboxRuntimeStatus;
 }
 
 // =============================================================================

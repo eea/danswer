@@ -1,9 +1,10 @@
 """Idle cleanup (Celery task).
 
 Exercises ``cleanup_idle_sandboxes_task`` end-to-end against real Postgres +
-Redis. The sandbox operations (``list_session_workspaces``,
+Redis; the per-sandbox reap runs through ``sleep_sandbox`` (sandbox
+lifecycle). The sandbox operations (``list_session_workspaces``,
 ``create_snapshot``, ``terminate``) are routed through the
-``StubSandboxManager`` from ``conftest.py``. The task body is
+``StubSandboxManager`` from ``conftest.py``. The sweep is
 backend-agnostic, so we only need to install the stub via
 ``get_sandbox_manager``.
 """
@@ -13,7 +14,7 @@ from __future__ import annotations
 import datetime
 import logging
 from collections.abc import Generator
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import update
@@ -22,19 +23,18 @@ from sqlalchemy.orm import Session
 from onyx.background.celery.tasks.build import tasks as tasks_module
 from onyx.background.celery.tasks.build.tasks import cleanup_idle_sandboxes_task
 from onyx.configs.constants import OnyxRedisLocks
-from onyx.db.enums import BuildSessionStatus
-from onyx.db.enums import SandboxStatus
-from onyx.db.models import BuildSession
-from onyx.db.models import Sandbox
-from onyx.db.models import Snapshot
-from onyx.db.models import User
+from onyx.db.enums import BuildSessionStatus, SandboxStatus
+from onyx.db.models import BuildSession, Sandbox, Snapshot, User
 from onyx.redis.redis_pool import get_redis_client
+from onyx.server.features.build.db.build_session import session_runtime_stale
 from onyx.server.features.build.sandbox.models import SnapshotResult
+from onyx.server.features.build.session import (
+    sandbox_lifecycle as sandbox_lifecycle_module,
+)
 from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
 from shared_configs.contextvars import CURRENT_TENANT_ID_CONTEXTVAR
 from tests.common.craft.stubs import StubSandboxManager
-from tests.external_dependency_unit.craft.db_helpers import make_sandbox
-from tests.external_dependency_unit.craft.db_helpers import make_user
+from tests.external_dependency_unit.craft.db_helpers import make_sandbox, make_user
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -48,7 +48,7 @@ def stubbed_cleanup(
 ) -> StubSandboxManager:
     """Wire the stub so the cleanup task runs entirely against it.
 
-    The task body is backend-agnostic now: it calls
+    The sweep is backend-agnostic: it calls
     ``sandbox_manager.list_session_workspaces(sandbox_id)`` rather than a
     Kubernetes-only helper, so we just need to redirect
     ``get_sandbox_manager`` to the stub. Per-test bodies can override
@@ -64,11 +64,18 @@ def stubbed_cleanup(
 def short_idle_threshold(monkeypatch: pytest.MonkeyPatch) -> int:
     """Lower the idle threshold so tests can backdate a heartbeat cheaply.
 
+    Patched in both consuming modules: the task reads it for the background
+    snapshot cutoff; ``is_sandbox_idle`` (sandbox lifecycle) reads it for the
+    idle partition and the pre-kill re-check.
+
     Returns the threshold (seconds) so tests can reason about boundary
     conditions without hard-coding magic numbers.
     """
     threshold = 60
     monkeypatch.setattr(tasks_module, "SANDBOX_IDLE_TIMEOUT_SECONDS", threshold)
+    monkeypatch.setattr(
+        sandbox_lifecycle_module, "SANDBOX_IDLE_TIMEOUT_SECONDS", threshold
+    )
     return threshold
 
 
@@ -96,10 +103,12 @@ def _isolated_redis_lock() -> Generator[None, None, None]:
     """
     redis_client = get_redis_client(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
     redis_client.delete(OnyxRedisLocks.CLEANUP_IDLE_SANDBOXES_BEAT_LOCK)
+    redis_client.delete(tasks_module.RUNNING_SANDBOX_CURSOR_KEY)
     try:
         yield
     finally:
         redis_client.delete(OnyxRedisLocks.CLEANUP_IDLE_SANDBOXES_BEAT_LOCK)
+        redis_client.delete(tasks_module.RUNNING_SANDBOX_CURSOR_KEY)
 
 
 def _backdate_heartbeat(
@@ -159,7 +168,7 @@ def test_idle_sandbox_snapshotted_then_terminated_then_sleep_status(
     )
     stubbed_cleanup.terminate_silent = True
 
-    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
+    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)  # ty: ignore[invalid-argument-type]
 
     db_session.expire_all()
     refreshed = db_session.get(Sandbox, sandbox.id)
@@ -182,6 +191,153 @@ def test_idle_sandbox_snapshotted_then_terminated_then_sleep_status(
     assert stubbed_cleanup.terminate_count >= 1
 
 
+def test_orphan_workspace_cleanup_failure_does_not_block_sleep(
+    db_session: Session,
+    test_user: User,  # noqa: ARG001
+    stubbed_cleanup: StubSandboxManager,
+    short_idle_threshold: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An orphan is skipped even when deleting its workspace fails."""
+    user = make_user(db_session)
+    sandbox = make_sandbox(db_session, user)
+    orphan_session_id = uuid4()
+
+    _backdate_heartbeat(db_session, sandbox, seconds_ago=short_idle_threshold * 4)
+
+    stubbed_cleanup.list_session_workspaces_returns = [orphan_session_id]
+    stubbed_cleanup.terminate_silent = True
+
+    with caplog.at_level(logging.WARNING):
+        cleanup_idle_sandboxes_task.run(
+            tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE  # ty: ignore[invalid-argument-type]
+        )
+
+    db_session.expire_all()
+    refreshed = db_session.get(Sandbox, sandbox.id)
+    assert refreshed is not None
+    assert refreshed.status == SandboxStatus.SLEEPING
+    assert stubbed_cleanup.last_cleanup_session_workspace_payload == {
+        "sandbox_id": sandbox.id,
+        "session_id": orphan_session_id,
+    }
+    assert stubbed_cleanup.create_snapshot_count == 0
+    assert sandbox.id in stubbed_cleanup.terminated_sandbox_ids
+    assert any(
+        "Failed to remove orphan workspace" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_session_creation_lock_prevents_idle_reap(
+    db_session: Session,
+    test_user: User,  # noqa: ARG001
+    stubbed_cleanup: StubSandboxManager,
+    short_idle_threshold: int,
+) -> None:
+    """An uncommitted session workspace must not be treated as an orphan."""
+    user = make_user(db_session)
+    sandbox = make_sandbox(db_session, user)
+    _backdate_heartbeat(db_session, sandbox, seconds_ago=short_idle_threshold * 4)
+
+    # Model the visibility gap from session creation: the workspace already
+    # exists in the pod, but its owning BuildSession is not committed yet.
+    uncommitted_session_id = uuid4()
+    stubbed_cleanup.list_session_workspaces_returns = [uncommitted_session_id]
+
+    redis_client = get_redis_client(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
+    session_creation_lock = redis_client.lock(
+        f"{OnyxRedisLocks.SESSION_CREATE_LOCK_PREFIX}:{user.id}",
+        timeout=60,
+    )
+    assert session_creation_lock.acquire(blocking=False)
+    try:
+        cleanup_idle_sandboxes_task.run(
+            tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE  # ty: ignore[invalid-argument-type]
+        )
+    finally:
+        session_creation_lock.release()
+
+    db_session.expire_all()
+    refreshed = db_session.get(Sandbox, sandbox.id)
+    assert refreshed is not None
+    assert refreshed.status == SandboxStatus.RUNNING
+    assert stubbed_cleanup.list_session_workspaces_count == 0
+    assert stubbed_cleanup.last_cleanup_session_workspace_payload is None
+    assert sandbox.id not in stubbed_cleanup.terminated_sandbox_ids
+
+
+def test_session_created_during_snapshot_prevents_idle_reap(
+    db_session: Session,
+    test_user: User,  # noqa: ARG001
+    stubbed_cleanup: StubSandboxManager,
+    short_idle_threshold: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session committed during snapshots is caught by the final rescan."""
+    user = make_user(db_session)
+    sandbox = make_sandbox(db_session, user)
+    initial_session = BuildSession(
+        user_id=user.id,
+        name="initial-session",
+        status=BuildSessionStatus.ACTIVE,
+    )
+    db_session.add(initial_session)
+    db_session.commit()
+    _backdate_heartbeat(db_session, sandbox, seconds_ago=short_idle_threshold * 4)
+
+    stubbed_cleanup.list_session_workspaces_returns = [initial_session.id]
+    stubbed_cleanup.terminate_silent = True
+
+    redis_client = get_redis_client(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
+    creation_lock = redis_client.lock(
+        f"{OnyxRedisLocks.SESSION_CREATE_LOCK_PREFIX}:{user.id}",
+        timeout=60,
+    )
+
+    def create_snapshot_during_session_creation(
+        sandbox_id: UUID,
+        session_id: UUID,
+        tenant_id: str,
+    ) -> SnapshotResult:
+        assert sandbox_id == sandbox.id
+        assert session_id == initial_session.id
+        assert tenant_id == POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
+        assert creation_lock.acquire(blocking=False)
+        try:
+            new_session = BuildSession(
+                user_id=user.id,
+                name="concurrent-session",
+                status=BuildSessionStatus.ACTIVE,
+            )
+            db_session.add(new_session)
+            db_session.commit()
+            assert stubbed_cleanup.list_session_workspaces_returns is not None
+            stubbed_cleanup.list_session_workspaces_returns.append(new_session.id)
+        finally:
+            creation_lock.release()
+
+        return SnapshotResult(
+            storage_path=f"s3://snapshots/{sandbox.id}/{initial_session.id}.tar.gz",
+            size_bytes=1234,
+        )
+
+    monkeypatch.setattr(
+        stubbed_cleanup,
+        "create_snapshot",
+        create_snapshot_during_session_creation,
+    )
+
+    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)  # ty: ignore[invalid-argument-type]
+
+    db_session.expire_all()
+    refreshed = db_session.get(Sandbox, sandbox.id)
+    assert refreshed is not None
+    assert refreshed.status == SandboxStatus.RUNNING
+    assert stubbed_cleanup.list_session_workspaces_count == 2
+    assert sandbox.id not in stubbed_cleanup.terminated_sandbox_ids
+
+
 def test_active_sandbox_within_threshold_not_touched(
     db_session: Session,
     test_user: User,  # noqa: ARG001
@@ -199,7 +355,7 @@ def test_active_sandbox_within_threshold_not_touched(
     # workspace listing makes it a no-op so we can assert "not touched".
     stubbed_cleanup.list_session_workspaces_returns = []
 
-    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
+    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)  # ty: ignore[invalid-argument-type]
 
     db_session.expire_all()
     refreshed = db_session.get(Sandbox, sandbox.id)
@@ -228,7 +384,7 @@ def test_null_heartbeat_sandbox_past_created_at_included(
     stubbed_cleanup.list_session_workspaces_returns = []
     stubbed_cleanup.terminate_silent = True
 
-    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
+    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)  # ty: ignore[invalid-argument-type]
 
     db_session.expire_all()
     refreshed = db_session.get(Sandbox, sandbox.id)
@@ -275,7 +431,7 @@ def test_snapshot_failure_on_healthy_pod_aborts_sleep(
 
     with caplog.at_level(logging.WARNING):
         cleanup_idle_sandboxes_task.run(
-            tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
+            tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE  # ty: ignore[invalid-argument-type]
         )
 
     db_session.expire_all()
@@ -325,7 +481,7 @@ def test_opencode_history_snapshot_failure_on_healthy_pod_aborts_sleep(
 
     with caplog.at_level(logging.ERROR):
         cleanup_idle_sandboxes_task.run(
-            tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
+            tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE  # ty: ignore[invalid-argument-type]
         )
 
     db_session.expire_all()
@@ -346,14 +502,14 @@ def test_opencode_history_snapshot_failure_on_healthy_pod_aborts_sleep(
     )
 
 
-def test_opencode_history_snapshot_failure_on_unreachable_pod_still_terminates(
+def test_opencode_history_snapshot_failure_on_unreachable_pod_preserves_runtime(
     db_session: Session,
     test_user: User,  # noqa: ARG001
     stubbed_cleanup: StubSandboxManager,
     short_idle_threshold: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """If the pod is already unreachable, do not keep the sandbox RUNNING forever."""
+    """A health failure does not prove that pod-local files are lost."""
     user = make_user(db_session)
     sandbox = make_sandbox(db_session, user)
     _backdate_heartbeat(db_session, sandbox, seconds_ago=short_idle_threshold * 4)
@@ -378,29 +534,23 @@ def test_opencode_history_snapshot_failure_on_unreachable_pod_still_terminates(
 
     monkeypatch.setattr(stubbed_cleanup, "create_opencode_history_snapshot", _boom)
 
-    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
+    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)  # ty: ignore[invalid-argument-type]
 
     db_session.expire_all()
     refreshed = db_session.get(Sandbox, sandbox.id)
     assert refreshed is not None
-    assert refreshed.status == SandboxStatus.SLEEPING
-    assert {
-        "sandbox_id": sandbox.id
-    } in stubbed_cleanup.list_session_workspaces_payloads
-    assert sandbox.id in stubbed_cleanup.terminated_sandbox_ids
+    assert refreshed.status == SandboxStatus.RUNNING
+    assert sandbox.id not in stubbed_cleanup.terminated_sandbox_ids
 
 
-def test_snapshot_failure_on_unreachable_pod_still_terminates(
+def test_snapshot_failure_on_unreachable_pod_preserves_runtime(
     db_session: Session,
     test_user: User,  # noqa: ARG001
     stubbed_cleanup: StubSandboxManager,
     short_idle_threshold: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unreachable pod is terminated despite the snapshot failure: its
-    workspace is already gone, so keeping it RUNNING forever (never sleeping,
-    never reclaimed) is worse than terminating.
-    """
+    """Preserve files after snapshot failure, including on an unhealthy pod."""
     user = make_user(db_session)
     sandbox = make_sandbox(db_session, user)
     session_row = BuildSession(
@@ -419,21 +569,23 @@ def test_snapshot_failure_on_unreachable_pod_still_terminates(
     def _boom(
         _sandbox_id: object, _session_id: object, _tenant_id: object
     ) -> SnapshotResult:
+        # Once the snapshot call establishes that the pod is unreachable, a
+        # second workspace listing must not be required to terminate it.
+        stubbed_cleanup.list_session_workspaces_returns = None
         raise RuntimeError("S3 unreachable")
 
     monkeypatch.setattr(stubbed_cleanup, "create_snapshot", _boom)
     stubbed_cleanup.health_check_returns = False  # pod unreachable
     stubbed_cleanup.terminate_silent = True
 
-    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
+    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)  # ty: ignore[invalid-argument-type]
 
     db_session.expire_all()
     refreshed = db_session.get(Sandbox, sandbox.id)
     assert refreshed is not None
-    # Unreachable pod is terminated despite the snapshot failure. (Tenant-wide
-    # task; assert our sandbox's outcome, not global counts.)
-    assert refreshed.status == SandboxStatus.SLEEPING
-    assert stubbed_cleanup.terminate_count >= 1
+    assert refreshed.status == SandboxStatus.RUNNING
+    assert stubbed_cleanup.list_session_workspaces_count == 1
+    assert sandbox.id not in stubbed_cleanup.terminated_sandbox_ids
 
 
 def test_sessions_marked_idle_and_nextjs_ports_cleared(
@@ -451,6 +603,7 @@ def test_sessions_marked_idle_and_nextjs_ports_cleared(
         name="session-a",
         status=BuildSessionStatus.ACTIVE,
         nextjs_port=3010,
+        skills_hash="old",
     )
     session_b = BuildSession(
         user_id=user.id,
@@ -467,7 +620,7 @@ def test_sessions_marked_idle_and_nextjs_ports_cleared(
     stubbed_cleanup.list_session_workspaces_returns = []
     stubbed_cleanup.terminate_silent = True
 
-    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
+    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)  # ty: ignore[invalid-argument-type]
 
     db_session.expire_all()
     refreshed_a = db_session.get(BuildSession, session_a.id)
@@ -477,22 +630,18 @@ def test_sessions_marked_idle_and_nextjs_ports_cleared(
     assert refreshed_b.status == BuildSessionStatus.IDLE
     assert refreshed_a.nextjs_port is None
     assert refreshed_b.nextjs_port is None
+    assert not session_runtime_stale(refreshed_a, sandbox)
+    assert not session_runtime_stale(refreshed_b, sandbox)
 
 
-def test_idle_reaped_before_non_idle_background_snapshot(
+def test_sweep_preserves_query_order_for_idle_and_non_idle_sandboxes(
     db_session: Session,
     test_user: User,  # noqa: ARG001
     stubbed_cleanup: StubSandboxManager,
     short_idle_threshold: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A single sweep reaps the idle sandbox (snapshot + terminate) before it
-    background-snapshots a non-idle-but-stale one.
-
-    ``get_running_sandboxes`` is forced to return the non-idle sandbox first,
-    so a regression to interleaved processing would background-snapshot it
-    before the idle one is reaped; idle-first partitioning must override that.
-    """
+    """Process both sandbox states in UUID order so the cursor records progress."""
     nonidle_user = make_user(db_session)
     nonidle_sandbox = make_sandbox(db_session, nonidle_user)
     nonidle_session = BuildSession(
@@ -531,18 +680,6 @@ def test_idle_reaped_before_non_idle_background_snapshot(
 
     monkeypatch.setattr(stubbed_cleanup, "list_session_workspaces", _list_workspaces)
 
-    # The sweep query has no ORDER BY, so force the adversarial order rather
-    # than relying on physical row order matching commit order.
-    real_get_running_sandboxes = tasks_module.get_running_sandboxes
-
-    def _nonidle_first(session: Session) -> list[Sandbox]:
-        return sorted(
-            real_get_running_sandboxes(session),
-            key=lambda s: s.id != nonidle_sandbox.id,
-        )
-
-    monkeypatch.setattr(tasks_module, "get_running_sandboxes", _nonidle_first)
-
     stubbed_cleanup.create_snapshot_returns = SnapshotResult(
         storage_path="s3://snapshots/ordering.tar.gz",
         size_bytes=1234,
@@ -567,7 +704,7 @@ def test_idle_reaped_before_non_idle_background_snapshot(
     monkeypatch.setattr(stubbed_cleanup, "create_snapshot", _recording_create_snapshot)
     monkeypatch.setattr(stubbed_cleanup, "terminate", _recording_terminate)
 
-    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
+    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)  # ty: ignore[invalid-argument-type]
 
     assert ("create_snapshot", idle_sandbox.id) in call_log, "idle never snapshotted"
     assert ("terminate", idle_sandbox.id) in call_log, "idle never terminated"
@@ -579,9 +716,10 @@ def test_idle_reaped_before_non_idle_background_snapshot(
     idle_terminate_idx = call_log.index(("terminate", idle_sandbox.id))
     nonidle_snapshot_idx = call_log.index(("create_snapshot", nonidle_sandbox.id))
 
-    # The idle sandbox is fully reaped (snapshot, then terminate) before the
-    # non-idle sandbox is background-snapshotted.
-    assert idle_snapshot_idx < idle_terminate_idx < nonidle_snapshot_idx
+    if idle_sandbox.id < nonidle_sandbox.id:
+        assert idle_snapshot_idx < idle_terminate_idx < nonidle_snapshot_idx
+    else:
+        assert nonidle_snapshot_idx < idle_snapshot_idx < idle_terminate_idx
 
     # The non-idle sandbox is never terminated.
     assert ("terminate", nonidle_sandbox.id) not in call_log
@@ -596,6 +734,57 @@ def test_idle_reaped_before_non_idle_background_snapshot(
         refreshed_nonidle is not None
         and refreshed_nonidle.status == SandboxStatus.RUNNING
     )
+
+
+def test_heartbeat_refresh_mid_sweep_aborts_reap(
+    db_session: Session,
+    test_user: User,  # noqa: ARG001
+    stubbed_cleanup: StubSandboxManager,
+    short_idle_threshold: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A heartbeat refreshed mid-sweep (e.g. user resume) must abort the reap."""
+    user = make_user(db_session)
+    sandbox = make_sandbox(db_session, user)
+    session_row = BuildSession(
+        user_id=user.id,
+        name="resumed-mid-sweep-session",
+        status=BuildSessionStatus.ACTIVE,
+    )
+    db_session.add(session_row)
+    db_session.commit()
+    db_session.refresh(session_row)
+
+    _backdate_heartbeat(db_session, sandbox, seconds_ago=short_idle_threshold * 4)
+
+    stubbed_cleanup.list_session_workspaces_returns = [session_row.id]
+    stubbed_cleanup.supports_opencode_history_persistence = True
+    stubbed_cleanup.create_opencode_history_snapshot_returns = True
+    stubbed_cleanup.terminate_silent = True
+
+    def _resume_then_snapshot(
+        _sandbox_id: object, _session_id: object, _tenant_id: object
+    ) -> SnapshotResult:
+        db_session.execute(
+            update(Sandbox)
+            .where(Sandbox.id == sandbox.id)
+            .values(last_heartbeat=datetime.datetime.now(datetime.timezone.utc))
+        )
+        db_session.commit()
+        return SnapshotResult(
+            storage_path=f"s3://snapshots/{sandbox.id}/{session_row.id}.tar.gz",
+            size_bytes=1234,
+        )
+
+    monkeypatch.setattr(stubbed_cleanup, "create_snapshot", _resume_then_snapshot)
+
+    cleanup_idle_sandboxes_task.run(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)  # ty: ignore[invalid-argument-type]
+
+    db_session.expire_all()
+    refreshed = db_session.get(Sandbox, sandbox.id)
+    assert refreshed is not None
+    assert refreshed.status == SandboxStatus.RUNNING
+    assert sandbox.id not in stubbed_cleanup.terminated_sandbox_ids
 
 
 def test_task_holds_redis_lock_for_duration(
@@ -629,7 +818,7 @@ def test_task_holds_redis_lock_for_duration(
 
         try:
             cleanup_idle_sandboxes_task.run(
-                tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
+                tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE  # ty: ignore[invalid-argument-type]
             )
 
             # Task must have bailed without doing any work.

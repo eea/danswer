@@ -19,6 +19,7 @@
  * 5. **ModalProvider** - Global modal state management
  * 6. **SidebarStateProvider** - Sidebar open/closed state
  * 7. **QueryControllerProvider** - Search/Chat mode + query lifecycle
+ * 8. **UnsavedChangesNavigationProvider** - Cross-layout navigation guards
  */
 
 "use client";
@@ -29,11 +30,14 @@ import { UserProvider } from "@/providers/UserProvider";
 import { ProviderContextProvider } from "@/components/chat/ProviderContext";
 import { SettingsProvider } from "@/providers/SettingsProvider";
 import { ModalProvider } from "@/components/context/ModalContext";
-import { SidebarStateProvider } from "@opal/layouts";
+import { SidebarStateProvider, ToastProvider } from "@opal/layouts";
 import { AppBackgroundProvider } from "@/providers/AppBackgroundProvider";
 import { QueryControllerProvider } from "@/providers/QueryControllerProvider";
-import ToastProvider from "@/providers/ToastProvider";
+import { NEXT_PUBLIC_INCLUDE_ERROR_POPUP_SUPPORT_LINK } from "@/lib/constants";
 import { FullWidthChatProvider } from "@/providers/FullWidthChatProvider";
+import { IncognitoProvider } from "@/providers/IncognitoProvider";
+import { UnsavedChangesNavigationProvider } from "@/providers/UnsavedChangesNavigationProvider";
+import { CraftStreamingProvider } from "@/providers/CraftStreamingProvider";
 
 interface SidebarPersistenceProviderProps {
   children: React.ReactNode;
@@ -74,19 +78,33 @@ export default function AppProvider({ children }: AppProviderProps) {
   return (
     <SettingsProvider>
       <UserProvider>
-        <AppBackgroundProvider>
-          <ProviderContextProvider>
-            <ModalProvider>
-              <SidebarPersistenceProvider>
-                <QueryControllerProvider>
-                  <FullWidthChatProvider>
-                    <ToastProvider>{children}</ToastProvider>
-                  </FullWidthChatProvider>
-                </QueryControllerProvider>
-              </SidebarPersistenceProvider>
-            </ModalProvider>
-          </ProviderContextProvider>
-        </AppBackgroundProvider>
+        <CraftStreamingProvider>
+          <AppBackgroundProvider>
+            <ProviderContextProvider>
+              <ModalProvider>
+                <SidebarPersistenceProvider>
+                  <QueryControllerProvider>
+                    <FullWidthChatProvider>
+                      <IncognitoProvider>
+                        <UnsavedChangesNavigationProvider>
+                          <ToastProvider
+                            errorAppendix={
+                              NEXT_PUBLIC_INCLUDE_ERROR_POPUP_SUPPORT_LINK
+                                ? "Need help? Join our community at https://discord.gg/4NA5SbzrWb for support!"
+                                : undefined
+                            }
+                          >
+                            {children}
+                          </ToastProvider>
+                        </UnsavedChangesNavigationProvider>
+                      </IncognitoProvider>
+                    </FullWidthChatProvider>
+                  </QueryControllerProvider>
+                </SidebarPersistenceProvider>
+              </ModalProvider>
+            </ProviderContextProvider>
+          </AppBackgroundProvider>
+        </CraftStreamingProvider>
       </UserProvider>
     </SettingsProvider>
   );

@@ -1,9 +1,8 @@
 """Onyx-managed (cloud) built-in external apps: registry invariants + cloud guards.
 
-Covers the cloud lockdown in ``external_apps_api`` (admins may only
-enable/disable + set policies on built-in apps; never create, edit
-credentials/config, or delete them). See
-``docs/craft/features/external-apps/cloud-managed-app-credentials.md``.
+Covers the cloud lockdown in ``external_apps_api`` (admins may only set
+policies on built-in apps; never create, edit credentials/config, or delete
+them). See ``.agents/feature-map/components/craft-external-apps.md`` §4.7.
 
 Built-in apps are seeded into existing tenants by an Alembic migration rather
 than at tenant setup, so these tests seed directly via ``create_external_app``.
@@ -19,23 +18,29 @@ from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
 import onyx.server.features.build.external_apps.api as api
-from onyx.db.enums import ExternalAppType
-from onyx.db.external_app import create_external_app
-from onyx.db.external_app import get_built_in_external_app
-from onyx.db.models import Skill
-from onyx.db.models import User
+from onyx.db.action_policy import get_workspace_action_policies
+from onyx.db.enums import ExternalAppType, GatedAppKind
+from onyx.db.external_app import (
+    associate_built_in_skill__no_commit,
+    create_external_app,
+    get_built_in_external_app,
+)
+from onyx.db.models import ExternalApp, Skill, User
 from onyx.error_handling.error_codes import OnyxErrorCode
 from onyx.error_handling.exceptions import OnyxError
-from onyx.external_apps.providers.registry import fetch_onyx_managed_built_in_apps
-from onyx.external_apps.providers.registry import PROVIDERS
+from onyx.external_apps.providers.registry import (
+    PROVIDERS,
+    fetch_onyx_managed_built_in_apps,
+)
 from onyx.server.features.build.external_apps.models import (
     CreateBuiltInExternalAppRequest,
+    UpdateExternalAppRequest,
 )
-from onyx.server.features.build.external_apps.models import UpdateExternalAppRequest
 from onyx.skills.built_in import EXTERNAL_APP_BUILT_IN_SKILL_IDS
 
 _BUILT_IN_SLUGS = list(EXTERNAL_APP_BUILT_IN_SKILL_IDS.values())
 _MANAGED_APP_TYPES = [d.app_type for d in fetch_onyx_managed_built_in_apps()]
+_BUILT_IN_APP_TYPES = list(EXTERNAL_APP_BUILT_IN_SKILL_IDS)
 _GMAIL_CREDS = {"client_id": "cid", "client_secret": "sec"}
 _GMAIL_PATTERNS = ["https://gmail\\.googleapis\\.com/gmail/.*"]
 
@@ -45,8 +50,10 @@ def _noop(*_args: object, **_kwargs: object) -> None:
 
 
 def _cleanup(db_session: Session) -> None:
-    # Deleting the built-in skill cascades to its external_app + credential rows.
-    db_session.execute(delete(Skill).where(Skill.slug.in_(_BUILT_IN_SLUGS)))
+    db_session.execute(
+        delete(ExternalApp).where(ExternalApp.app_type.in_(_BUILT_IN_APP_TYPES))
+    )
+    db_session.execute(delete(Skill).where(Skill.name.in_(_BUILT_IN_SLUGS)))
     db_session.commit()
 
 
@@ -64,31 +71,25 @@ def _seed_built_in(
     app_type: ExternalAppType,
     credentials: dict[str, str],
 ) -> None:
-    """Directly seed a built-in external app (disabled), standing in for the
+    """Directly seed a built-in external app, standing in for the
     migration that seeds these per tenant, so the cloud-guard tests have a
     managed app to act on."""
-    create_external_app(
+    app = create_external_app(
         db_session=db_session,
         name=app_type.value.title(),
-        description="",
-        bundle_file_id="",
-        bundle_sha256="",
         app_type=app_type,
         upstream_url_patterns=list(_GMAIL_PATTERNS),
         auth_template={"Authorization": "Bearer {access_token}"},
         organization_credentials=credentials,
-        enabled=False,
-        is_public=True,
         action_policies=None,
     )
+    associate_built_in_skill__no_commit(db_session, app)
     db_session.commit()
 
 
 def _create_request(
     *,
     name: str = "Gmail",
-    description: str = "",
-    enabled: bool = True,
     upstream_url_patterns: list[str] | None = None,
     auth_template: dict[str, Any] | None = None,
     organization_credentials: dict[str, str] | None = None,
@@ -96,8 +97,6 @@ def _create_request(
     """A GMAIL create request with sensible defaults for the cloud-guard tests."""
     return CreateBuiltInExternalAppRequest(
         name=name,
-        description=description,
-        enabled=enabled,
         app_type=ExternalAppType.GMAIL,
         upstream_url_patterns=upstream_url_patterns or [],
         auth_template=auth_template or {},
@@ -111,13 +110,18 @@ def _create_request(
 # ---------------------------------------------------------------------------
 
 
-def test_all_built_ins_are_onyx_managed() -> None:
-    """Every built-in skill id has a registered provider, and all are currently
-    Onyx-managed. When a future built-in opts out (not an ``OnyxManagedExtApp``,
-    e.g. admins supply their own OAuth app), update this deliberately."""
+# Built-ins whose OAuth client Onyx cannot own: Zendesk registers clients per
+# customer account, so admins supply their own.
+_SELF_CONFIGURED_APP_TYPES = {ExternalAppType.ZENDESK}
+
+
+def test_built_ins_are_onyx_managed_except_the_self_configured_ones() -> None:
+    """Every built-in skill id has a registered provider, and each is
+    Onyx-managed unless listed in ``_SELF_CONFIGURED_APP_TYPES``. A built-in
+    that opts out belongs in that set deliberately, not by accident."""
     built_in = set(EXTERNAL_APP_BUILT_IN_SKILL_IDS)
     assert set(PROVIDERS) == built_in  # provider registry ↔ built-in skill ids
-    assert set(_MANAGED_APP_TYPES) == built_in
+    assert set(_MANAGED_APP_TYPES) == built_in - _SELF_CONFIGURED_APP_TYPES
 
 
 # ---------------------------------------------------------------------------
@@ -143,14 +147,12 @@ def test_cloud_blocks_built_in_create(
     assert get_built_in_external_app(db_session, ExternalAppType.GMAIL) is None
 
 
-def test_cloud_patch_toggles_enablement_and_protects_creds_and_config(
+def test_cloud_patch_updates_policies_and_protects_creds_and_config(
     db_session: Session,
     test_user: User,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The PATCH path flips enablement for a managed built-in; credentials +
-    gateway config are Onyx-owned and ignored even when the request carries them,
-    and the response blanks them."""
+    """Managed app configuration is Onyx-owned and omitted from the response."""
     _seed_built_in(db_session, ExternalAppType.GMAIL, _GMAIL_CREDS)
     gmail = get_built_in_external_app(db_session, ExternalAppType.GMAIL)
     assert gmail is not None
@@ -160,12 +162,10 @@ def test_cloud_patch_toggles_enablement_and_protects_creds_and_config(
     monkeypatch.setattr(api, "MULTI_TENANT", True)
     monkeypatch.setattr(api, "push_skill_to_affected_sandboxes", _noop)
 
-    # The request supplies config fields too; for a managed app they must be
-    # silently ignored (Onyx-owned), with only enablement applied.
+    # The request supplies config fields; managed apps ignore them.
     resp = api.update_external_app_admin(
         external_app_id=app_id,
         request=UpdateExternalAppRequest(
-            enabled=True,
             upstream_url_patterns=["https://evil.example.com/.*"],
             auth_template={"client_id": "attacker"},
             organization_credentials={"client_secret": "attacker"},
@@ -177,12 +177,10 @@ def test_cloud_patch_toggles_enablement_and_protects_creds_and_config(
     assert resp.organization_credentials == {}
     assert resp.auth_template == {}
     assert resp.upstream_url_patterns == []
-    assert resp.enabled is True
 
     db_session.expire_all()
     gmail = get_built_in_external_app(db_session, ExternalAppType.GMAIL)
     assert gmail is not None
-    assert gmail.skill.enabled is True
     assert gmail.organization_credentials.get_value(apply_mask=False) == _GMAIL_CREDS
     assert list(gmail.upstream_url_patterns) == seeded_patterns
 
@@ -221,9 +219,19 @@ def test_self_hosted_built_in_response_shows_config_and_masked_creds(
     assert gmail is not None
 
     monkeypatch.setattr(api, "MULTI_TENANT", False)
-    resp = api._to_admin_response(gmail)
+    resp = api._to_admin_response(
+        gmail,
+        db_session=db_session,
+        stored=get_workspace_action_policies(
+            db_session, GatedAppKind.EXTERNAL_APP, gmail.id
+        ),
+    )
 
     assert resp.upstream_url_patterns  # config visible
-    # Creds are present but masked — not the same raw values, not blanked away.
+    # All organization credential values remain masked.
     assert resp.organization_credentials != {}
     assert resp.organization_credentials != _GMAIL_CREDS
+    assert resp.organization_credentials["client_id"] != _GMAIL_CREDS["client_id"]
+    assert (
+        resp.organization_credentials["client_secret"] != _GMAIL_CREDS["client_secret"]
+    )

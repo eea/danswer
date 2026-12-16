@@ -1,6 +1,5 @@
 """HTTP client for ``opencode serve`` — the only transport Onyx Craft
-uses to drive in-sandbox agent turns. Design lives in
-``docs/craft/features/opencode-serve-client.md``.
+uses to drive in-sandbox agent turns.
 
 Public surface:
 
@@ -8,45 +7,83 @@ Public surface:
 - :class:`ClientTimeouts`
 
 Sandbox-event types come from :mod:`onyx.server.features.build.sandbox.event_schema`.
+
+Event-stream rules. Each rule prevents a bug that this translator had:
+
+1. A turn has many steps. opencode sets ``time.completed`` on the
+   ``message.updated`` of EVERY step (tool-call step, answer step, ...). Only
+   ``session.idle`` or ``session.status`` with ``status.type == "idle"`` ends
+   the turn. ``message.updated`` only caches role, finish reason, and errors.
+2. ``session.status.status`` is a tagged union (``idle``/``busy``/``retry``).
+   Compare ``status["type"]``, not ``status``. Build test fixtures from
+   captured payloads, not hand-typed shapes.
+3. ``message.part.delta`` can arrive up to ~300 ms before the
+   ``message.updated`` that gives its role. ``_is_assistant_message``
+   REST-fetches an unknown message once (``get_message``) and caches the
+   result. Do not buffer deltas until metadata arrives: a stream drop would
+   lose them.
+4. ``/event`` does not support ``Last-Event-ID``. After a reconnect, the
+   cumulative ``part.text`` on the next ``message.part.updated`` fills the gap
+   (``_reconcile_part_text``).
+5. The stream is a hint; opencode's REST state is the truth. When the stream
+   is ambiguous, read REST state. Do not add compensating stream logic.
+
+``permission.asked`` for ``connect_app`` drives the connect-card flow. Every
+other category is auto-allowed with a WARN log: production ``opencode.json``
+allows all categories, so an ask means the config is missing a category.
+The HTTP Basic username is ``OPENCODE_SERVER_USERNAME`` (``"opencode"``).
 """
 
 from __future__ import annotations
 
 import queue
 import time
-from collections.abc import Callable
-from collections.abc import Generator
-from collections.abc import Iterable
-from dataclasses import dataclass
-from dataclasses import field
-from typing import Any
-from typing import cast
+from collections.abc import Callable, Generator, Iterable
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+from typing import Any, cast
 from uuid import uuid4
 
 import httpx
 
 from onyx.cache.factory import get_cache_backend
+from onyx.cache.interface import CacheBackend
 from onyx.server.features.build import connect_app
-from onyx.server.features.build.configs import OPENCODE_SERVE_CONNECT_TIMEOUT
-from onyx.server.features.build.configs import OPENCODE_SERVE_EVENT_READ_TIMEOUT
-from onyx.server.features.build.configs import OPENCODE_SERVE_REQUEST_TIMEOUT
-from onyx.server.features.build.configs import OPENCODE_SERVER_USERNAME
-from onyx.server.features.build.configs import SANDBOX_APPROVAL_WAIT_TIMEOUT_SECONDS
-from onyx.server.features.build.configs import SANDBOX_TURN_TIMEOUT_SECONDS
-from onyx.server.features.build.configs import SSE_KEEPALIVE_INTERVAL
-from onyx.server.features.build.packets import SubagentStartedPacket
-from onyx.server.features.build.sandbox.event_schema import AgentMessageChunk
-from onyx.server.features.build.sandbox.event_schema import AgentThoughtChunk
-from onyx.server.features.build.sandbox.event_schema import Error
-from onyx.server.features.build.sandbox.event_schema import PromptResponse
-from onyx.server.features.build.sandbox.event_schema import ToolCallProgress
-from onyx.server.features.build.sandbox.event_schema import ToolCallStart
-from onyx.server.features.build.sandbox.event_schema import TURN_ERROR_CODE_SESSION
-from onyx.server.features.build.sandbox.event_schema import TURN_ERROR_CODE_TIMEOUT
-from onyx.server.features.build.sandbox.event_schema import TURN_ERROR_CODE_TRANSPORT
-from onyx.server.features.build.sandbox.opencode.event_bus import _Subscription
-from onyx.server.features.build.sandbox.opencode.event_bus import BUS_CLOSED_SENTINEL
-from onyx.server.features.build.sandbox.opencode.event_bus import PodEventBus
+from onyx.server.features.build.configs import (
+    OPENCODE_PROMPT_INACTIVITY_TIMEOUT_SECONDS,
+    OPENCODE_SERVE_ABORT_TIMEOUT,
+    OPENCODE_SERVE_CONNECT_TIMEOUT,
+    OPENCODE_SERVE_EVENT_READ_TIMEOUT,
+    OPENCODE_SERVE_REQUEST_TIMEOUT,
+    OPENCODE_SERVE_SESSION_INIT_TIMEOUT,
+    OPENCODE_SERVER_USERNAME,
+    SANDBOX_APPROVAL_WAIT_TIMEOUT_SECONDS,
+    SSE_KEEPALIVE_INTERVAL,
+)
+from onyx.server.features.build.packets import (
+    CompactionPacket,
+    ContextUsagePacket,
+    SubagentStartedPacket,
+)
+from onyx.server.features.build.sandbox.event_schema import (
+    TURN_ERROR_CODE_SESSION,
+    TURN_ERROR_CODE_TIMEOUT,
+    TURN_ERROR_CODE_TRANSPORT,
+    ActivityTimeoutError,
+    AgentMessageChunk,
+    AgentThoughtChunk,
+    Error,
+    PromptResponse,
+    TextPartMetadata,
+    ToolCallProgress,
+    ToolCallStart,
+)
+from onyx.server.features.build.sandbox.models import PromptAttachment
+from onyx.server.features.build.sandbox.opencode.event_bus import (
+    BUS_CLOSED_SENTINEL,
+    PodEventBus,
+    _Subscription,
+)
 from onyx.server.features.build.sandbox.sse import SSEKeepalive
 from onyx.utils.logger import setup_logger
 from shared_configs.contextvars import get_current_tenant_id
@@ -79,13 +116,14 @@ SandboxEvent = (
 class ClientTimeouts:
     """HTTP timeouts for one ``OpencodeServeClient`` instance.
 
-    Defaults pull from ``configs.py`` so deployment can tune via env without
-    touching the client.
+    Defaults come from ``configs.py``. Session initialization has a separate
+    budget for cold directory startup.
     """
 
     connect_timeout: float = OPENCODE_SERVE_CONNECT_TIMEOUT
     request_timeout: float = OPENCODE_SERVE_REQUEST_TIMEOUT
     event_read_timeout: float = OPENCODE_SERVE_EVENT_READ_TIMEOUT
+    session_init_timeout: float = OPENCODE_SERVE_SESSION_INIT_TIMEOUT
 
 
 # ---------------------------------------------------------------------------
@@ -98,11 +136,12 @@ class ClientTimeouts:
 class _TurnState:
     """Mutable per-turn state used by the translator.
 
-    Lives only for the duration of one ``send_message`` call. Not exposed
-    outside this module.
+    Each prompt driver or live subscriber owns one instance.
     """
 
     session_id: str
+    # Live readers replace identified parts; durable writers consume deltas.
+    emit_part_snapshots: bool = False
     # ToolCallStart is emitted only on the FIRST sighting of a callID.
     seen_tool_calls: set[str] = field(default_factory=set)
     # PromptResponse is yielded at most once per turn; subsequent backstop
@@ -139,6 +178,9 @@ class _TurnState:
     # decision endpoint answers directly); reject an undecided request for a clean
     # decline. A late reject after the user answered is a harmless no-op.
     pending_connect_app_deadlines: dict[str, float] = field(default_factory=dict)
+    connect_app_request_ids: set[str] = field(default_factory=set)
+    # Set from BOTH message.updated and hydration — text deltas race ahead of message.updated.
+    summary_message_ids: set[str] = field(default_factory=set)
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +374,8 @@ def _hydrate_message(
     )
     if role == "assistant":
         state.assistant_message_ids.add(msg_id)
+        if info.get("summary") is True:
+            state.summary_message_ids.add(msg_id)
     elif role == "user":
         state.user_message_ids.add(msg_id)
     else:
@@ -381,6 +425,8 @@ def _emit_text_delta(
     # _is_assistant_message hydrates via REST when the role is unknown.
     if not _is_assistant_message(state, msg_id, fetch_message):
         return
+    if isinstance(msg_id, str) and msg_id in state.summary_message_ids:
+        return
     if field_name != "text":
         # Non-text fields (e.g. tool input streaming, future extensions)
         # have no sandbox-event mapping yet. Drop silently.
@@ -401,6 +447,7 @@ def _emit_text_delta(
             {
                 "sessionUpdate": "agent_thought_chunk",
                 "content": {"type": "text", "text": delta},
+                "_meta": TextPartMetadata(partId=part_id),
             }
         )
     elif part_type == "text":
@@ -409,6 +456,7 @@ def _emit_text_delta(
             {
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": delta},
+                "_meta": TextPartMetadata(partId=part_id),
             }
         )
     # Other part types (step-start, step-finish, tool, ...) don't carry
@@ -446,9 +494,62 @@ def _state_for_session(state: _TurnState, session_id: str) -> _TurnState:
         return state
     child_state = state.child_states.get(session_id)
     if child_state is None:
-        child_state = _TurnState(session_id=session_id)
+        child_state = _TurnState(
+            session_id=session_id, emit_part_snapshots=state.emit_part_snapshots
+        )
         state.child_states[session_id] = child_state
     return child_state
+
+
+def _is_summary_message(state: _TurnState, msg_id: Any) -> bool:
+    return isinstance(msg_id, str) and msg_id in state.summary_message_ids
+
+
+def _context_usage_from_info(info: dict[str, Any]) -> ContextUsagePacket | None:
+    if info.get("summary") is True:
+        return None
+    tokens = info.get("tokens")
+    if not isinstance(tokens, dict):
+        return None
+    cache = tokens.get("cache")
+    cache = cache if isinstance(cache, dict) else {}
+
+    def _n(value: Any) -> int:
+        return int(value) if isinstance(value, (int, float)) else 0
+
+    used = (
+        _n(tokens.get("input"))
+        + _n(tokens.get("output"))
+        + _n(tokens.get("reasoning"))
+        + _n(cache.get("read"))
+        + _n(cache.get("write"))
+    )
+    if used <= 0:
+        return None
+    cost = info.get("cost")
+    return ContextUsagePacket(
+        used_tokens=used,
+        cost=float(cost) if isinstance(cost, (int, float)) else None,
+    )
+
+
+def _fetch_summary_text(
+    state: _TurnState,
+    fetch_message: Callable[[str], dict[str, Any] | None] | None,
+) -> str | None:
+    if fetch_message is None or not state.summary_message_ids:
+        return None
+    texts: list[str] = []
+    for msg_id in state.summary_message_ids:
+        body = fetch_message(msg_id)
+        if not isinstance(body, dict):
+            continue
+        for part in body.get("parts") or []:
+            if isinstance(part, dict) and part.get("type") == "text":
+                text = part.get("text")
+                if isinstance(text, str) and text:
+                    texts.append(text)
+    return "\n\n".join(texts) or None
 
 
 def translate_opencode_event(
@@ -597,11 +698,15 @@ def translate_opencode_event(
         if part_type == "reasoning":
             if not _is_assistant_message(state, part.get("messageID"), fetch_message):
                 return
+            if _is_summary_message(state, part.get("messageID")):
+                return
             yield from _reconcile_reasoning_part(part, state)
             return
 
         if part_type == "text":
             if not _is_assistant_message(state, part.get("messageID"), fetch_message):
+                return
+            if _is_summary_message(state, part.get("messageID")):
                 return
             yield from _reconcile_text_part(part, state)
             return
@@ -649,9 +754,14 @@ def translate_opencode_event(
         msg_id = info.get("id")
         if isinstance(msg_id, str):
             state.assistant_message_ids.add(msg_id)
+            if info.get("summary") is True:
+                state.summary_message_ids.add(msg_id)
         finish = info.get("finish")
         if isinstance(finish, str):
             state.last_finish = finish
+        usage = _context_usage_from_info(info)
+        if usage is not None:
+            yield usage
         # A message error DOES kill the turn — surface it.
         err = info.get("error")
         if err and isinstance(err, dict):
@@ -676,6 +786,10 @@ def translate_opencode_event(
         err = props.get("error") or {}
         if isinstance(err, dict):
             yield from _emit_terminator(state, error=err)
+        return
+
+    if etype == "session.compacted":
+        yield CompactionPacket(summary=_fetch_summary_text(state, fetch_message))
         return
 
     # Everything else (server.heartbeat, session.created, session.diff,
@@ -729,14 +843,18 @@ def _reconcile_part_text(
     if not isinstance(expected, str):
         return
     local = state.local_text.get(part_id, "")
-    if len(expected) > len(local):
+    if len(expected) >= len(local):
         tail = expected[len(local) :]
         state.local_text[part_id] = expected
-        if tail:
+        if tail or (state.emit_part_snapshots and expected):
+            metadata = TextPartMetadata(partId=part_id)
+            if state.emit_part_snapshots:
+                metadata["snapshotText"] = expected
             yield emit_class.model_validate(
                 {
                     "sessionUpdate": session_update,
                     "content": {"type": "text", "text": tail},
+                    "_meta": metadata,
                 }
             )
     elif len(expected) < len(local):
@@ -757,10 +875,10 @@ def _merge_field_meta(event: SandboxEvent, extra: dict[str, Any]) -> None:
 
     ``field_meta`` (aliased ``_meta``) already carries ``toolName`` for tool
     events; merge rather than overwrite so both survive ``model_dump``."""
-    existing = getattr(event, "field_meta", None)
+    existing = getattr(event, "field_meta", None)  # ods: ignore[getattr]
     merged: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
     merged.update(extra)
-    setattr(event, "field_meta", merged)
+    setattr(event, "field_meta", merged)  # noqa: B010
 
 
 def _emit_tool_events(
@@ -882,8 +1000,7 @@ class OpencodeServeClient:
     sourcing the per-pod password, resolving the pod IP, and choosing the
     LLM model live in the sandbox manager. This client just speaks HTTP.
 
-    See ``docs/craft/features/opencode-serve-client.md`` for the full
-    design.
+    See the module docstring for the event-stream rules.
     """
 
     def __init__(
@@ -1080,6 +1197,12 @@ class OpencodeServeClient:
         response") are retried with short backoff before bubbling up.
         """
         directory_params = {"directory": directory}
+        # Both lookup and creation can initialize a cold directory-scoped Instance.
+        initialization_timeout = httpx.Timeout(
+            self._timeouts.session_init_timeout,
+            connect=self._timeouts.connect_timeout,
+            pool=self._timeouts.connect_timeout,
+        )
         if opencode_session_id:
             # GET is idempotent — safe to retry on either ConnectError or
             # RemoteProtocolError.
@@ -1087,6 +1210,7 @@ class OpencodeServeClient:
                 "GET",
                 f"/session/{opencode_session_id}",
                 params=directory_params,
+                timeout=initialization_timeout,
                 idempotent=True,
             )
             if r.status_code == 200:
@@ -1122,6 +1246,7 @@ class OpencodeServeClient:
             "POST",
             "/session",
             params=directory_params,
+            timeout=initialization_timeout,
             json=body,
             idempotent=False,
         )
@@ -1167,6 +1292,16 @@ class OpencodeServeClient:
         )
         return False
 
+    def dispose_instance(self, *, directory: str) -> None:
+        """Dispose the directory-scoped runtime so OpenCode reloads managed files."""
+        r = self._request(
+            "POST",
+            "/instance/dispose",
+            params={"directory": directory},
+            idempotent=True,
+        )
+        _raise_for_status(r, "instance dispose")
+
     def list_messages(
         self, opencode_session_id: str, *, directory: str
     ) -> list[dict[str, Any]]:
@@ -1195,6 +1330,7 @@ class OpencodeServeClient:
                 f"/session/{opencode_session_id}/abort",
                 params={"directory": directory},
                 json={},
+                timeout=OPENCODE_SERVE_ABORT_TIMEOUT,
             )
         except httpx.HTTPError as e:
             logger.warning(
@@ -1245,7 +1381,9 @@ class OpencodeServeClient:
         directory: str,
         model_provider: str | None = None,
         model_id: str | None = None,
-        timeout: float = SANDBOX_TURN_TIMEOUT_SECONDS,
+        attachments: list[PromptAttachment] | None = None,
+        timeout: float = OPENCODE_PROMPT_INACTIVITY_TIMEOUT_SECONDS,
+        absolute_timeout: float | None = None,
         should_interrupt: Callable[[], bool] | None = None,
     ) -> Generator[SandboxEvent, None, None]:
         """Stream one turn of SandboxEvents via the shared per-pod bus.
@@ -1256,7 +1394,9 @@ class OpencodeServeClient:
         directory will 404 the session.
 
         ``GeneratorExit`` (browser disconnect) → POST ``/abort``.
-        Wall-clock timeout → POST ``/abort`` and yield :class:`Error`.
+        ``timeout`` is renewed by scoped turn activity. ``absolute_timeout``,
+        when supplied, remains a fixed wall-clock budget. Either timeout posts
+        ``/abort`` and yields :class:`Error`.
         """
         if self._event_bus is None:
             raise RuntimeError(
@@ -1278,9 +1418,14 @@ class OpencodeServeClient:
             # may be in a reconnect window after a transient disconnect, so do
             # not fail on the short HTTP connect timeout; wait within the turn's
             # wall-clock budget while emitting keepalives.
+            readiness_timeout = (
+                min(timeout, absolute_timeout)
+                if absolute_timeout is not None
+                else timeout
+            )
             ready = yield from self._wait_for_event_stream_ready(
                 sub,
-                timeout,
+                readiness_timeout,
                 turn_started_at,
                 should_interrupt=should_interrupt,
             )
@@ -1293,6 +1438,7 @@ class OpencodeServeClient:
                     message,
                     model_provider,
                     model_id,
+                    attachments=attachments,
                     directory=directory,
                 )
                 prompt_posted = True
@@ -1313,14 +1459,18 @@ class OpencodeServeClient:
                 )
                 return
 
-            remaining_timeout = max(0.0, timeout - (time.monotonic() - turn_started_at))
             yield from self._consume_from_bus(
                 sub,
-                remaining_timeout,
+                timeout,
                 opencode_session_id,
                 state,
                 fetch_message,
                 directory=directory,
+                absolute_deadline=(
+                    turn_started_at + absolute_timeout
+                    if absolute_timeout is not None
+                    else None
+                ),
                 parent_resolver=self._event_bus.parent_of,
                 children_resolver=self._event_bus.list_children,
                 should_interrupt=should_interrupt,
@@ -1332,6 +1482,13 @@ class OpencodeServeClient:
             raise
         finally:
             self._event_bus.unsubscribe(sub)
+            if state.connect_app_request_ids:
+                try:
+                    cache = get_cache_backend(tenant_id=get_current_tenant_id())
+                    for request_id in state.connect_app_request_ids:
+                        connect_app.clear_pending(request_id, cache)
+                except Exception:
+                    logger.exception("connect_app cleanup failed for ended turn")
 
     def _wait_for_event_stream_ready(
         self,
@@ -1423,6 +1580,7 @@ class OpencodeServeClient:
         fetch_message: Callable[[str], dict[str, Any] | None],
         *,
         directory: str,
+        absolute_deadline: float | None = None,
         parent_resolver: Callable[[str], str | None] | None = None,
         children_resolver: Callable[[str], list[str]] | None = None,
         should_interrupt: Callable[[], bool] | None = None,
@@ -1434,11 +1592,13 @@ class OpencodeServeClient:
         deterministically: we abort opencode and emit our own terminating
         ``PromptResponse`` rather than waiting on a ``session.idle`` that may
         never arrive after an abort — otherwise an interrupted, event-less turn
-        would pin its slot until ``timeout``."""
+        would pin its slot until ``timeout``. Scoped parent and descendant
+        packets renew ``timeout``; synthetic SSE keepalives do not."""
         terminated_locally = False
-        start = time.monotonic()
-        last_event = start
-        last_interrupt_check = start
+        started_at = time.monotonic()
+        last_activity_at = started_at
+        last_keepalive_at = started_at
+        last_interrupt_check = started_at
         while True:
             now = time.monotonic()
             if should_interrupt is not None and now - last_interrupt_check >= 1.0:
@@ -1452,27 +1612,34 @@ class OpencodeServeClient:
                 state, now, directory=directory
             )
 
-            remaining = timeout - (time.monotonic() - start)
+            inactivity_remaining = timeout - (now - last_activity_at)
+            absolute_remaining = (
+                absolute_deadline - now
+                if absolute_deadline is not None
+                else float("inf")
+            )
+            remaining = min(inactivity_remaining, absolute_remaining)
             if remaining <= 0:
                 self.abort(opencode_session_id, directory=directory)
-                yield Error.model_validate(
-                    {
-                        "code": TURN_ERROR_CODE_TIMEOUT,
-                        "message": "Timeout waiting for response",
-                    }
-                )
+                if absolute_remaining <= 0:
+                    yield Error.model_validate(
+                        {
+                            "code": TURN_ERROR_CODE_TIMEOUT,
+                            "message": "Turn exceeded maximum duration",
+                        }
+                    )
+                else:
+                    yield ActivityTimeoutError(message="Timeout waiting for activity")
                 return
 
             try:
                 raw = sub.queue.get(timeout=min(remaining, 1.0))
             except queue.Empty:
-                idle = time.monotonic() - last_event
-                if idle >= SSE_KEEPALIVE_INTERVAL:
+                now = time.monotonic()
+                if now - last_keepalive_at >= SSE_KEEPALIVE_INTERVAL:
                     yield SSEKeepalive()
-                    last_event = time.monotonic()
+                    last_keepalive_at = now
                 continue
-
-            last_event = time.monotonic()
 
             if raw is BUS_CLOSED_SENTINEL:
                 if not terminated_locally:
@@ -1488,15 +1655,16 @@ class OpencodeServeClient:
             if raw.get("type") == "server.connected":
                 continue
 
+            last_activity_at = time.monotonic()
+
             for sandbox_event in translate_opencode_event(
                 raw,
                 state,
                 fetch_message,
                 parent_resolver=parent_resolver,
                 children_resolver=children_resolver,
-                fetch_message_by_session=lambda session_id,
-                message_id: self.get_message(
-                    session_id, message_id, directory=directory
+                fetch_message_by_session=lambda session_id, message_id: (
+                    self.get_message(session_id, message_id, directory=directory)
                 ),
             ):
                 if isinstance(sandbox_event, (Error, PromptResponse)):
@@ -1518,6 +1686,7 @@ class OpencodeServeClient:
         model_provider: str | None,
         model_id: str | None,
         *,
+        attachments: list[PromptAttachment] | None = None,
         directory: str,
     ) -> None:
         """POST /session/.../prompt_async.
@@ -1527,7 +1696,17 @@ class OpencodeServeClient:
         ``model`` and opencode falls back to the session's default
         (written by ``setup_session_workspace`` into ``opencode.json``).
         """
-        body: dict[str, Any] = {"parts": [{"type": "text", "text": message}]}
+        parts: list[dict[str, str]] = [{"type": "text", "text": message}]
+        parts.extend(
+            {
+                "type": "file",
+                "mime": attachment.mime_type,
+                "filename": attachment.name,
+                "url": (PurePosixPath(directory) / attachment.path).as_uri(),  # ty: ignore[deprecated]
+            }
+            for attachment in attachments or []
+        )
+        body: dict[str, Any] = {"parts": parts}
         if model_provider and model_id:
             body["model"] = {"providerID": model_provider, "modelID": model_id}
         # idempotent=False: only the 401 reload retries this POST.
@@ -1616,15 +1795,30 @@ class OpencodeServeClient:
         """Announce the card and stash the answer context, then return — the
         decision endpoint answers opencode out-of-band (see :mod:`connect_app`).
         Doesn't block; the consume loop's timeout fallback rejects if the user
-        never decides. App slug comes from the tool's ``context.ask`` metadata.
+        never decides. The app ID comes from the tool's ``context.ask`` metadata.
         """
         props = evt.get("properties") or {}
         meta_raw = props.get("metadata")
         meta = meta_raw if isinstance(meta_raw, dict) else {}
-        app_slug = meta.get("app")
-        if not app_slug:
+        raw_external_app_id = meta.get("external_app_id")
+        if raw_external_app_id is None:
             logger.warning(
-                "connect_app permission missing app metadata (meta=%s perm_id=%s); "
+                "connect_app permission is missing app metadata "
+                "(meta=%s perm_id=%s); denying",
+                meta,
+                perm_id,
+            )
+            self.answer_permission(
+                state.session_id, perm_id, allow=False, directory=directory
+            )
+            return
+
+        try:
+            external_app_id = int(raw_external_app_id)
+        except (TypeError, ValueError):
+            logger.warning(
+                "connect_app permission has invalid app metadata "
+                "(meta=%s perm_id=%s); "
                 "denying",
                 meta,
                 perm_id,
@@ -1636,7 +1830,14 @@ class OpencodeServeClient:
 
         build_session_id = directory.rstrip("/").rsplit("/", 1)[-1]
         request_id = str(uuid4())
+        deadline = time.monotonic() + SANDBOX_APPROVAL_WAIT_TIMEOUT_SECONDS
+        cache: CacheBackend | None = None
         try:
+            request = connect_app.ConnectAppRequest(
+                request_id=request_id,
+                external_app_id=external_app_id,
+                reason=meta.get("reason") or None,
+            )
             cache = get_cache_backend(tenant_id=get_current_tenant_id())
             connect_app.stash_pending(
                 request_id,
@@ -1645,30 +1846,32 @@ class OpencodeServeClient:
                     opencode_session_id=state.session_id,
                     perm_id=perm_id,
                     directory=directory,
+                    request=request,
+                    expires_at=time.time() + SANDBOX_APPROVAL_WAIT_TIMEOUT_SECONDS,
                 ),
                 cache,
             )
+            state.connect_app_request_ids.add(request_id)
             connect_app.announce_request(
                 build_session_id,
-                connect_app.ConnectAppRequest(
-                    request_id=request_id,
-                    app_slug=str(app_slug),
-                    reason=meta.get("reason") or None,
-                ),
+                request,
                 cache,
             )
         except Exception:
             logger.exception(
-                "connect_app announce failed for app=%s; denying", app_slug
+                "connect_app announce failed for app=%s; denying", external_app_id
             )
+            if cache is not None:
+                try:
+                    connect_app.clear_pending(request_id, cache)
+                except Exception:
+                    logger.exception("connect_app cleanup failed for %s", request_id)
             self.answer_permission(
                 state.session_id, perm_id, allow=False, directory=directory
             )
             return
 
-        state.pending_connect_app_deadlines[perm_id] = (
-            time.monotonic() + SANDBOX_APPROVAL_WAIT_TIMEOUT_SECONDS
-        )
+        state.pending_connect_app_deadlines[perm_id] = deadline
 
     def _reject_expired_connect_app_permissions(
         self, state: _TurnState, now: float, *, directory: str

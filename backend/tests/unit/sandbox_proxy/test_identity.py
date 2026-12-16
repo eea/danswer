@@ -1,15 +1,13 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
-from uuid import UUID
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
-from onyx.sandbox_proxy import identity as identity_mod
-from onyx.sandbox_proxy.identity import IdentityResolver
-from onyx.sandbox_proxy.identity import ResolvedSandbox
-from onyx.sandbox_proxy.identity import SandboxIdentity
+from onyx.sandbox_proxy.sandbox_identity import resolution as identity_mod
+from onyx.sandbox_proxy.sandbox_identity.models import ResolvedSandbox, SandboxIdentity
+from onyx.sandbox_proxy.sandbox_identity.resolution import IdentityResolver, source_ip
 from tests.unit.sandbox_proxy.conftest import StaticLookup
 
 
@@ -138,3 +136,17 @@ def test_with_session_then_without_session_round_trips() -> None:
     session_id = uuid4()
 
     assert sandbox.with_session(session_id).without_session() == sandbox
+
+
+@pytest.mark.parametrize(
+    "address, expected",
+    [
+        ("10.0.0.1", "10.0.0.1"),
+        ("::ffff:10.0.0.1", "10.0.0.1"),
+        ("2001:db8::1", "2001:db8::1"),
+        ("2001:0db8:0:0:0:0:0:1", "2001:db8::1"),
+        ("invalid", None),
+    ],
+)
+def test_source_ip_normalizes_peer(address: str, expected: str | None) -> None:
+    assert source_ip((address, 12345)) == expected

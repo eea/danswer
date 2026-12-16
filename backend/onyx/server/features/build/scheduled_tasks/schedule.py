@@ -1,13 +1,15 @@
 """Pure helpers for compiling, validating, and reasoning about schedules.
 
-Single source of truth for the cron semantics described in
-``docs/craft/features/scheduled-tasks/overview.md``:
+Single source of truth for cron semantics:
 
 - The DB stores a canonical 5-field cron string + ``editor_mode`` (UI hint).
   All three editor modes (interval, daily/weekly, advanced) compile to the
   same cron form on save.
 - ``compute_next_run_at`` returns UTC datetimes. Comparison happens in UTC,
   and cron expressions are evaluated in UTC.
+- A cron with no future fire is rejected at create and edit.
+- Pause sets ``next_run_at`` to NULL. Resume computes it forward from now, so
+  missed fires do not run. A past-due task fires once, then advances.
 - Editor payloads are strictly typed via the Pydantic models below. Anything
   reaching ``compile_to_cron`` has already been validated by Pydantic at the
   HTTP boundary, so the function is a pure transformation — no
@@ -21,19 +23,15 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from datetime import timezone
 from typing import Literal
 
 from cron_descriptor import ExpressionDescriptor
 from croniter import croniter
-from pydantic import BaseModel
-from pydantic import ConfigDict
-from pydantic import Field
-from pydantic import field_validator
-from pydantic import model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from onyx.error_handling.error_codes import OnyxErrorCode
 from onyx.error_handling.exceptions import OnyxError
+from onyx.utils.datetime import datetime_to_utc
 
 EditorMode = Literal["interval", "daily_weekly", "advanced"]
 IntervalUnit = Literal["minutes", "hours", "days"]
@@ -210,10 +208,7 @@ def compute_next_run_at(cron: str, after: datetime) -> datetime:
     """
     _validate_cron(cron)
 
-    if after.tzinfo is None:
-        after = after.replace(tzinfo=timezone.utc)
-    else:
-        after = after.astimezone(timezone.utc)
+    after = datetime_to_utc(after)
 
     try:
         itr = croniter(cron, after)
@@ -224,9 +219,7 @@ def compute_next_run_at(cron: str, after: datetime) -> datetime:
             f"Cron expression has no future fire: {cron!r}",
         ) from e
 
-    if next_fire.tzinfo is None:
-        return next_fire.replace(tzinfo=timezone.utc)
-    return next_fire.astimezone(timezone.utc)
+    return datetime_to_utc(next_fire)
 
 
 def next_n_fires(
@@ -243,10 +236,7 @@ def next_n_fires(
         raise OnyxError(OnyxErrorCode.INVALID_INPUT, "n must be positive")
     _validate_cron(cron)
 
-    if after.tzinfo is None:
-        after = after.replace(tzinfo=timezone.utc)
-    else:
-        after = after.astimezone(timezone.utc)
+    after = datetime_to_utc(after)
 
     itr = croniter(cron, after)
     fires: list[datetime] = []
@@ -258,9 +248,7 @@ def next_n_fires(
                 OnyxErrorCode.INVALID_INPUT,
                 f"Cron expression has no future fire: {cron!r}",
             ) from e
-        if nxt.tzinfo is None:
-            nxt = nxt.replace(tzinfo=timezone.utc)
-        fires.append(nxt.astimezone(timezone.utc))
+        fires.append(datetime_to_utc(nxt))
     return fires
 
 

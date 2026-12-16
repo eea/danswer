@@ -3,7 +3,7 @@ import { use } from "react";
 import { unstable_noStore as noStore } from "next/cache";
 import {
   getCurrentUserSS,
-} from "@/lib/userSS";
+} from "@/lib/users/svcSS";
 import { fetchSS } from "@/lib/utilsSS";
 import { User } from "@/lib/types";
 import { HealthCheckBanner } from "@/components/health/healthcheck";

@@ -3,7 +3,6 @@
 import { useSettings } from "@/lib/settings/hooks";
 import Image from "next/image";
 import { defaultTailwindCSS, IconProps } from "@/components/icons/icons";
-import { SiZeromq } from "react-icons/si";
 import { HeaderTitle } from "@/components/header/HeaderTitle";
 
 export function Logo({

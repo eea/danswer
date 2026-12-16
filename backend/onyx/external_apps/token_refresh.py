@@ -6,8 +6,7 @@ behind :func:`ensure_fresh_credentials`. Each step takes its own short session, 
 no connection is held across the lock wait or the POST.
 """
 
-from datetime import datetime
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
@@ -16,19 +15,22 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from onyx.db.engine.sql_engine import get_session_with_tenant
-from onyx.db.external_app import delete_external_app_user_credential
-from onyx.db.external_app import get_external_app_by_id
-from onyx.db.external_app import get_external_app_user_credential
-from onyx.db.external_app import upsert_external_app_user_credential
-from onyx.db.models import ExternalApp
-from onyx.external_apps.providers.base import OAuthExternalAppProvider
-from onyx.external_apps.providers.base import TokenRefreshTerminalError
-from onyx.external_apps.providers.base import TokenRefreshTransientError
+from onyx.db.external_app import (
+    disconnect_external_app_for_user,
+    get_external_app_by_id,
+    get_external_app_user_credential,
+    upsert_external_app_user_credential,
+)
+from onyx.error_handling.exceptions import OnyxError
+from onyx.external_apps.providers.base import (
+    OAuthExternalAppProvider,
+    TokenRefreshTerminalError,
+    TokenRefreshTransientError,
+)
 from onyx.external_apps.providers.registry import get_provider_for_app
-from onyx.external_apps.token_utils import needs_refresh
-from onyx.external_apps.token_utils import stamp_expires_at
-from onyx.redis.lock_context import redis_shared_lock
-from onyx.redis.lock_context import RedisSharedLockAcquisitionError
+from onyx.external_apps.token_utils import needs_refresh, stamp_expires_at
+from onyx.redis.lock_context import RedisSharedLockAcquisitionError, redis_shared_lock
+from onyx.skills.push import push_skills_for_users
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
@@ -38,8 +40,9 @@ logger = setup_logger()
 _LOCK_HELD_S = 30.0
 _LOCK_WAIT_S = 5.0
 
-# Gathered inside a session for the POST: provider, stored creds, client id/secret.
-_RefreshInputs = tuple[OAuthExternalAppProvider, dict[str, Any], str, str]
+# Gathered inside a session for the POST: provider, stored creds, client
+# id/secret, token endpoint.
+_RefreshInputs = tuple[OAuthExternalAppProvider, dict[str, Any], str, str, str]
 
 
 def ensure_fresh_credentials(
@@ -99,11 +102,13 @@ def _refresh_under_lock(
         inputs = _load_refresh_inputs(db, external_app_id, user_id)
     if inputs is None:
         return
-    provider, stored, client_id, client_secret = inputs
+    provider, stored, client_id, client_secret, token_url = inputs
 
     # POST with no DB connection held.
     try:
-        refreshed = provider.refresh_credentials(stored, client_id, client_secret)
+        refreshed = provider.refresh_credentials(
+            stored, client_id, client_secret, token_url=token_url
+        )
     except TokenRefreshTransientError as exc:
         # Keep the existing token; retry on a later request.
         logger.warning(
@@ -115,9 +120,11 @@ def _refresh_under_lock(
     except TokenRefreshTerminalError as exc:
         # Dead grant: drop the credential so the app reads as disconnected.
         with get_session_with_tenant(tenant_id=tenant_id) as db:
-            delete_external_app_user_credential(
+            disconnect_external_app_for_user(
                 db, external_app_id=external_app_id, user_id=user_id
             )
+            push_skills_for_users({user_id}, db)
+            db.commit()
         logger.warning(
             "ea_token_refresh.terminal_cleared external_app_id=%s user_id=%s error=%s",
             external_app_id,
@@ -144,7 +151,8 @@ def _load_refresh_inputs(
     db: Session, external_app_id: int, user_id: UUID
 ) -> _RefreshInputs | None:
     """The POST inputs, or ``None`` when there's nothing to do (app gone /
-    non-OAuth / no stored creds / token still fresh / no client creds)."""
+    non-OAuth / no stored creds / token still fresh / no client creds / no
+    resolvable token endpoint)."""
     app = get_external_app_by_id(db, external_app_id)
     if app is None:
         return None
@@ -156,14 +164,25 @@ def _load_refresh_inputs(
     if stored is None or not needs_refresh(stored, datetime.now(timezone.utc)):
         return None
 
-    client = _client_credentials(app)
-    if client is None:
+    org_credentials = app.organization_credentials.get_value(apply_mask=False)
+    client_id = org_credentials.get("client_id")
+    client_secret = org_credentials.get("client_secret")
+    if not client_id or not client_secret:
         logger.warning(
             "ea_token_refresh.missing_client_creds external_app_id=%s", external_app_id
         )
         return None
-    client_id, client_secret = client
-    return provider, stored, client_id, client_secret
+    try:
+        token_url = provider.resolve_oauth_flow(org_credentials).token_url
+    except OnyxError as exc:
+        # Nothing to POST to, so keep the existing token rather than clear it.
+        logger.warning(
+            "ea_token_refresh.unresolvable_token_url external_app_id=%s error=%s",
+            external_app_id,
+            exc,
+        )
+        return None
+    return provider, stored, client_id, client_secret, token_url
 
 
 def _read_stored_credentials(
@@ -176,13 +195,3 @@ def _read_stored_credentials(
     if user_cred is None:
         return None
     return user_cred.user_credentials.get_value(apply_mask=False)
-
-
-def _client_credentials(app: ExternalApp) -> tuple[str, str] | None:
-    """The app's OAuth client_id/client_secret, or None if an admin hasn't set them."""
-    org_credentials = app.organization_credentials.get_value(apply_mask=False)
-    client_id = org_credentials.get("client_id")
-    client_secret = org_credentials.get("client_secret")
-    if not client_id or not client_secret:
-        return None
-    return client_id, client_secret

@@ -1,44 +1,70 @@
 import json
 import logging
 import time
-from contextlib import AbstractContextManager
-from contextlib import nullcontext
-from typing import Any
-from typing import Generic
-from typing import TypeVar
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, nullcontext
+from http import HTTPStatus
+from typing import Any, Generic, NoReturn, TypeVar
 
-import boto3
-from opensearchpy import OpenSearch
-from opensearchpy import TransportError
-from opensearchpy import Urllib3AWSV4SignerAuth
+from opensearchpy import (
+    NotFoundError,
+    OpenSearch,
+    TransportError,
+    Urllib3AWSV4SignerAuth,
+)
 from opensearchpy.helpers import bulk
+from opensearchpy.helpers.errors import BulkIndexError
 from pydantic import BaseModel
 
-from onyx.configs.app_configs import DEFAULT_OPENSEARCH_CLIENT_TIMEOUT_S
-from onyx.configs.app_configs import OPENSEARCH_ADMIN_PASSWORD
-from onyx.configs.app_configs import OPENSEARCH_ADMIN_USERNAME
-from onyx.configs.app_configs import OPENSEARCH_AUTH_METHOD
-from onyx.configs.app_configs import OPENSEARCH_AWS_REGION
-from onyx.configs.app_configs import OPENSEARCH_AWS_SERVICE
-from onyx.configs.app_configs import OPENSEARCH_CA_CERTS
-from onyx.configs.app_configs import OPENSEARCH_CLIENT_CERT
-from onyx.configs.app_configs import OPENSEARCH_CLIENT_KEY
-from onyx.configs.app_configs import OPENSEARCH_HOST
-from onyx.configs.app_configs import OPENSEARCH_REST_API_PORT
-from onyx.configs.app_configs import OPENSEARCH_USE_SSL
-from onyx.configs.app_configs import OPENSEARCH_VERIFY_CERTS
-from onyx.document_index.interfaces_new import TenantState
-from onyx.document_index.opensearch.constants import OpenSearchAuthMethod
-from onyx.document_index.opensearch.constants import OpenSearchSearchType
-from onyx.document_index.opensearch.schema import DocumentChunk
-from onyx.document_index.opensearch.schema import DocumentChunkWithoutVectors
-from onyx.document_index.opensearch.schema import get_opensearch_doc_chunk_id
+from onyx.configs.app_configs import (
+    DEFAULT_OPENSEARCH_CLIENT_TIMEOUT_S,
+    OPENSEARCH_ADMIN_PASSWORD,
+    OPENSEARCH_ADMIN_USERNAME,
+    OPENSEARCH_AUTH_METHOD,
+    OPENSEARCH_AWS_REGION,
+    OPENSEARCH_AWS_SERVICE,
+    OPENSEARCH_CA_CERTS,
+    OPENSEARCH_CLIENT_CERT,
+    OPENSEARCH_CLIENT_KEY,
+    OPENSEARCH_HOST,
+    OPENSEARCH_REST_API_PORT,
+    OPENSEARCH_USE_SSL,
+    OPENSEARCH_VERIFY_CERTS,
+    PIT_KEEP_ALIVE,
+)
+from onyx.document_index.interfaces import TenantState
+from onyx.document_index.opensearch.constants import (
+    DEFAULT_MAX_CHUNK_SIZE,
+    RESOURCE_CHECK_TIMEOUT_SECONDS,
+    OpenSearchAuthMethod,
+    OpenSearchSearchType,
+)
+from onyx.document_index.opensearch.models import (
+    NodesResourceStats,
+    VectorResourceStats,
+)
+from onyx.document_index.opensearch.schema import (
+    CHUNK_INDEX_FIELD_NAME,
+    CONTENT_VECTOR_FIELD_NAME,
+    DOCUMENT_ID_FIELD_NAME,
+    MAX_CHUNK_SIZE_FIELD_NAME,
+    TENANT_ID_FIELD_NAME,
+    TITLE_VECTOR_FIELD_NAME,
+    DocumentChunk,
+    DocumentChunkWithoutVectors,
+    get_opensearch_doc_chunk_id,
+)
 from onyx.document_index.opensearch.search import DEFAULT_OPENSEARCH_MAX_RESULT_WINDOW
-from onyx.server.metrics.opensearch_search import observe_opensearch_search
-from onyx.server.metrics.opensearch_search import record_opensearch_search_error
-from onyx.server.metrics.opensearch_search import track_opensearch_search
+from onyx.server.metrics.opensearch_search import (
+    observe_opensearch_search,
+    record_opensearch_search_error,
+    track_opensearch_search,
+)
+from onyx.utils.fleet_telemetry import emit_stage_counter
 from onyx.utils.logger import setup_logger
 from onyx.utils.timing import log_function_time
+from shared_configs.contextvars import INDEX_ATTEMPT_INFO_CONTEXTVAR
 
 CLIENT_THRESHOLD_TO_LOG_SLOW_SEARCH_MS = 2000
 DEFAULT_INDEX_SETTINGS_TIMEOUT_S = 15
@@ -49,10 +75,11 @@ _RETRYABLE_UPDATE_ERROR_TYPES = (
 )
 
 
-_DOCUMENT_MISSING_ERROR_TYPE = "document_missing_exception"
-
-
 logger = setup_logger(__name__)
+
+# One update-by-query can touch thousands of chunks, so it gets longer than the
+# client's default request timeout.
+_UPDATE_BY_QUERY_TIMEOUT_S = 5 * 60
 # Set the logging level to WARNING to ignore INFO and DEBUG logs from
 # opensearch. By default it emits INFO-level logs for every request.
 # The opensearch-py library uses "opensearch" as the logger name for HTTP
@@ -62,6 +89,18 @@ opensearch_logger.setLevel(logging.WARNING)
 
 
 SchemaDocumentModel = TypeVar("SchemaDocumentModel")
+
+
+def _report_written_chunks(written: int, failed: int, started: float) -> None:
+    """Fleet telemetry for one bulk write made for an index attempt."""
+    context: tuple[int, int] | None = INDEX_ATTEMPT_INFO_CONTEXTVAR.get()
+    if context is not None:
+        emit_stage_counter(
+            context[1],
+            "write",
+            {"write_chunks": written, "write_errors": max(0, failed)},
+            duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+        )
 
 
 class SearchHit(BaseModel, Generic[SchemaDocumentModel]):
@@ -121,10 +160,123 @@ class OpenSearchIndexError(Exception):
     """
 
 
+class OpenSearchDocumentMissingError(Exception):
+    """Target chunks don't exist on an _update (404) and the caller opted to
+    surface this rather than fail (reindex port: doc not in FUTURE yet)."""
+
+    def __init__(
+        self,
+        missing_chunk_ids: list[str],
+        missing_document_ids: list[str] | None = None,
+    ) -> None:
+        self.missing_chunk_ids = missing_chunk_ids
+        # Only the layer that built the chunk ids knows the doc mapping; the
+        # client raises with chunks only and the index layer fills doc ids in.
+        self.missing_document_ids = missing_document_ids or []
+        super().__init__(
+            f"{len(missing_chunk_ids)} document chunk(s) missing during update."
+        )
+
+
+# Server-side error.type strings (not exposed as enums by opensearch-py; cf.
+# _RETRYABLE_UPDATE_ERROR_TYPES above). Status codes use http.HTTPStatus.
+_DOCUMENT_MISSING_ERROR_TYPE = "document_missing_exception"
+_VERSION_CONFLICT_ERROR_TYPE = "version_conflict_engine_exception"
+# Raised by a search whose PIT has expired/been deleted; we re-open and retry.
+_SEARCH_CONTEXT_MISSING_ERROR_TYPE = "search_context_missing"
+# Rejection by an index/cluster block, e.g. the read_only_allow_delete block
+# OpenSearch applies when disk usage crosses the flood-stage watermark.
+_CLUSTER_BLOCK_ERROR_TYPE = "cluster_block_exception"
+# Chunks per PIT-scan page. A port doc-batch is small (INDEX_BATCH_SIZE docs), so
+# one page covers a batch; paging still protects against a pathological doc.
+_PIT_SCAN_PAGE_SIZE = 1000
+# A scan that returns content vectors carries ~20 KB of JSON per chunk at 1024
+# dimensions, so it reads smaller pages to bound worker memory.
+_PIT_SCAN_PAGE_SIZE_WITH_VECTORS = 200
+# Ids per mget request, so the body stays under the cluster's http.max_content_length.
+_MGET_BATCH_SIZE = 500
+
+
+def is_cluster_block_error(e: Exception) -> bool:
+    """True when a request was rejected by an index/cluster block rather than a
+    problem with the request itself."""
+    return isinstance(e, TransportError) and _CLUSTER_BLOCK_ERROR_TYPE in str(e.error)
+
+
+class OpenSearchIndexWriteBlockedError(Exception):
+    """An existing index rejected a write because of a block (e.g.
+    read_only_allow_delete at the disk flood-stage watermark, or the write block
+    a managed service applies under storage or heap pressure). The index is
+    still fully readable — callers that can serve degraded may catch this.
+    Never raised for a missing index or a blocked index creation."""
+
+
+class SummarizedBulkIndexError(BulkIndexError):
+    """BulkIndexError whose message is the per-item summary. The base class
+    prints every item error, and their reasons can echo document content."""
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+
 class OpenSearchServerSideTimeout(Exception):
     """
     A server-side timeout occurred when searching an OpenSearch index.
     """
+
+
+def _summarize_write_errors(errors: list[dict[str, Any]]) -> str:
+    """Reduce raw per-item write errors to (op, status, type) counts.
+
+    Accepts bulk item errors ({op: {"status", "error"}}) and by-query failures
+    ({"id", "status", "cause"}). A reason can echo the offending document's
+    field values, so only op/status/type are surfaced — except a cluster
+    block's reason, which the server builds from the index name and the block.
+    """
+    counts: Counter[tuple[str, Any, str]] = Counter()
+    block_reason = ""
+    for error in errors:
+        if "cause" in error:
+            op, status, err_obj = "by_query", error.get("status", 0), error["cause"]
+        else:
+            op, item = next(iter(error.items()), ("", {}))
+            item = item if isinstance(item, dict) else {}
+            status, err_obj = item.get("status", 0), item.get("error")
+        err_obj = err_obj if isinstance(err_obj, dict) else {}
+        err_type = err_obj.get("type", "")
+        if err_type == _CLUSTER_BLOCK_ERROR_TYPE and not block_reason:
+            block_reason = str(err_obj.get("reason", ""))
+        counts[(op, status, err_type)] += 1
+    summary = ", ".join(
+        f"{count}x op={op or 'unknown'} status={status} type={err_type or 'unknown'}"
+        for (op, status, err_type), count in sorted(
+            counts.items(), key=lambda kv: str(kv)
+        )
+    )
+    return f"{summary} ({block_reason})" if block_reason else summary
+
+
+def _raise_summarized_by_query_error(e: TransportError, index_name: str) -> NoReturn:
+    """Re-raise a rejected by-query request with a compact message.
+
+    When every item fails, OpenSearch answers a by-query request with an error
+    status whose body lists each failed chunk, and the client puts that whole
+    body into the exception text (thousands of entries per document).
+    """
+    info = e.info if isinstance(e.info, dict) else {}
+    failures = info.get("failures")
+    if not isinstance(failures, list):
+        raise e
+    message = (
+        f"By-query write to index {index_name} was rejected (status "
+        f"{e.status_code}, total={info.get('total')}, "
+        f"deleted={info.get('deleted')}, updated={info.get('updated')}): "
+        f"{_summarize_write_errors(failures)}"
+    )
+    # from None: the cause's text is the full per-chunk body this replaces.
+    if is_cluster_block_error(e):
+        raise OpenSearchIndexWriteBlockedError(message) from None
+    raise RuntimeError(message) from None
 
 
 def get_new_body_without_vectors(body: dict[str, Any]) -> dict[str, Any]:
@@ -175,6 +327,7 @@ class OpenSearchClient(AbstractContextManager):
             (IAM). Defaults to OPENSEARCH_AUTH_METHOD.
         aws_region: AWS region used for SigV4 signing. Required when auth_method
             is IAM. Defaults to OPENSEARCH_AWS_REGION.
+        max_retries: Maximum transport retries after a failed request.
         aws_service: AWS service name for SigV4 signing ("es" for managed
             domains, "aoss" for Serverless). Defaults to OPENSEARCH_AWS_SERVICE.
     """
@@ -194,6 +347,7 @@ class OpenSearchClient(AbstractContextManager):
         auth_method: OpenSearchAuthMethod = OPENSEARCH_AUTH_METHOD,
         aws_region: str | None = OPENSEARCH_AWS_REGION,
         aws_service: str = OPENSEARCH_AWS_SERVICE,
+        max_retries: int = 3,
     ):
         logger.debug(
             "Creating OpenSearch client with host %s, port %s, auth method "
@@ -212,6 +366,8 @@ class OpenSearchClient(AbstractContextManager):
             # SigV4 signing for an AWS managed domain whose FGAC master is an
             # IAM ARN. Credentials come from the default boto3 chain (env, IRSA,
             # instance/task role); the signer refreshes them per request.
+            import boto3
+
             credentials = boto3.Session().get_credentials()
             if credentials is None:
                 raise ValueError(
@@ -237,7 +393,31 @@ class OpenSearchClient(AbstractContextManager):
             # partial results from OpenSearch, pass in a timeout parameter to
             # your request body that is less than this value.
             timeout=timeout,
+            max_retries=max_retries,
         )
+
+    def get_node_resource_stats(self) -> NodesResourceStats:
+        response: dict[str, Any] = self._client.nodes.stats(
+            node_id="data:true",
+            metric="jvm,fs",
+            params={
+                "request_timeout": RESOURCE_CHECK_TIMEOUT_SECONDS,
+                "timeout": f"{RESOURCE_CHECK_TIMEOUT_SECONDS}s",
+                "filter_path": "_nodes.failed,nodes.*.jvm.mem.heap_used_percent,nodes.*.fs.data.total_in_bytes,nodes.*.fs.data.available_in_bytes",
+            },
+        )
+        return NodesResourceStats.model_validate(response)
+
+    def get_vector_resource_stats(self) -> VectorResourceStats:
+        response: dict[str, Any] = self._client.transport.perform_request(
+            "GET",
+            "/_plugins/_knn/stats/circuit_breaker_triggered,graph_memory_usage_percentage",
+            params={
+                "request_timeout": RESOURCE_CHECK_TIMEOUT_SECONDS,
+                "timeout": f"{RESOURCE_CHECK_TIMEOUT_SECONDS}s",
+            },
+        )
+        return VectorResourceStats.model_validate(response)
 
     def __exit__(self, *_: Any) -> None:
         self.close()
@@ -248,7 +428,7 @@ class OpenSearchClient(AbstractContextManager):
         except Exception:
             pass
 
-    @log_function_time(print_only=True, debug_only=True, include_args=True)
+    @log_function_time(debug_only=True, include_args=True)
     def create_search_pipeline(
         self,
         pipeline_id: str,
@@ -271,7 +451,7 @@ class OpenSearchClient(AbstractContextManager):
         if not response.get("acknowledged", False):
             raise RuntimeError(f"Failed to create search pipeline {pipeline_id}.")
 
-    @log_function_time(print_only=True, debug_only=True, include_args=True)
+    @log_function_time(debug_only=True, include_args=True)
     def delete_search_pipeline(self, pipeline_id: str) -> None:
         """Deletes a search pipeline.
 
@@ -285,7 +465,7 @@ class OpenSearchClient(AbstractContextManager):
         if not response.get("acknowledged", False):
             raise RuntimeError(f"Failed to delete search pipeline {pipeline_id}.")
 
-    @log_function_time(print_only=True, debug_only=True, include_args=True)
+    @log_function_time(debug_only=True, include_args=True)
     def put_cluster_settings(self, settings: dict[str, Any]) -> bool:
         """Puts cluster settings.
 
@@ -306,7 +486,7 @@ class OpenSearchClient(AbstractContextManager):
             logger.error("Failed to put cluster settings: %s.", response)
             return False
 
-    @log_function_time(print_only=True, debug_only=True)
+    @log_function_time(debug_only=True)
     def list_indices_with_info(self) -> list[IndexInfo]:
         """
         Lists the indices in the OpenSearch cluster with information about each
@@ -316,25 +496,24 @@ class OpenSearchClient(AbstractContextManager):
             A list of IndexInfo objects for each index.
         """
         response = self._client.cat.indices(format="json")
-        indices: list[IndexInfo] = []
-        for raw_index_info in response:
-            indices.append(
-                IndexInfo(
-                    name=raw_index_info.get("index", ""),
-                    health=raw_index_info.get("health", ""),
-                    status=raw_index_info.get("status", ""),
-                    num_primary_shards=raw_index_info.get("pri", ""),
-                    num_replica_shards=raw_index_info.get("rep", ""),
-                    docs_count=raw_index_info.get("docs.count", ""),
-                    docs_deleted=raw_index_info.get("docs.deleted", ""),
-                    created_at=raw_index_info.get("creation.date.string", ""),
-                    total_size=raw_index_info.get("store.size", ""),
-                    primary_shards_size=raw_index_info.get("pri.store.size", ""),
-                )
+        indices: list[IndexInfo] = [
+            IndexInfo(
+                name=raw_index_info.get("index", ""),
+                health=raw_index_info.get("health", ""),
+                status=raw_index_info.get("status", ""),
+                num_primary_shards=raw_index_info.get("pri", ""),
+                num_replica_shards=raw_index_info.get("rep", ""),
+                docs_count=raw_index_info.get("docs.count", ""),
+                docs_deleted=raw_index_info.get("docs.deleted", ""),
+                created_at=raw_index_info.get("creation.date.string", ""),
+                total_size=raw_index_info.get("store.size", ""),
+                primary_shards_size=raw_index_info.get("pri.store.size", ""),
             )
+            for raw_index_info in response
+        ]
         return indices
 
-    @log_function_time(print_only=True, debug_only=True, include_args=True)
+    @log_function_time(debug_only=True, include_args=True)
     def cluster_health(
         self,
         level: str = "cluster",
@@ -357,7 +536,7 @@ class OpenSearchClient(AbstractContextManager):
         """
         return self._client.cluster.health(index=index, level=level)
 
-    @log_function_time(print_only=True, debug_only=True, include_args=True)
+    @log_function_time(debug_only=True, include_args=True)
     def cat_shards(
         self,
         index: str | None = None,
@@ -380,7 +559,7 @@ class OpenSearchClient(AbstractContextManager):
         """
         return self._client.cat.shards(format="json", h=columns, index=index)
 
-    @log_function_time(print_only=True, debug_only=True, include_args=True)
+    @log_function_time(debug_only=True, include_args=True)
     def allocation_explain(
         self,
         index: str | None = None,
@@ -413,7 +592,7 @@ class OpenSearchClient(AbstractContextManager):
             body["primary"] = primary
         return self._client.cluster.allocation_explain(body=body or None)
 
-    @log_function_time(print_only=True, debug_only=True)
+    @log_function_time(debug_only=True)
     def reroute_retry_failed(self) -> dict[str, Any]:
         """Triggers a cluster reroute with retry_failed=true.
 
@@ -432,14 +611,34 @@ class OpenSearchClient(AbstractContextManager):
         """
         return self._client.cluster.reroute(retry_failed=True)
 
-    @log_function_time(print_only=True, debug_only=True)
+    @log_function_time(debug_only=True)
     def ping(self) -> bool:
         """Pings the OpenSearch cluster.
 
         Returns:
             True if OpenSearch could be reached, False if it could not.
         """
-        return self._client.ping()
+        # opensearch-py's ping() discards the error, which hides TLS and auth
+        # failures from the readiness probe logs.
+        try:
+            return bool(self._client.transport.perform_request("HEAD", "/"))
+        except TransportError as e:
+            logger.warning("[OpenSearch] Ping failed: %s", e)
+            return False
+
+    @log_function_time(debug_only=True)
+    def get_opensearch_version(self) -> tuple[int, int] | None:
+        """Returns the (major, minor) OpenSearch version of the cluster.
+
+        Returns:
+            None if the cluster does not report an OpenSearch version, for
+                example an AWS domain in Elasticsearch compatibility mode.
+        """
+        version_info: dict[str, Any] = self._client.info()["version"]
+        if version_info.get("distribution") != "opensearch":
+            return None
+        major, minor = version_info["number"].split(".")[:2]
+        return int(major), int(minor)
 
     def close(self) -> None:
         """Closes the client.
@@ -528,7 +727,7 @@ class OpenSearchIndexClient(OpenSearchClient):
             self._index_name,
         )
 
-    @log_function_time(print_only=True, debug_only=True, include_args=True)
+    @log_function_time(debug_only=True, include_args=True)
     def create_index(self, mappings: dict[str, Any], settings: dict[str, Any]) -> None:
         """Creates the index.
 
@@ -558,7 +757,7 @@ class OpenSearchIndexClient(OpenSearchClient):
             )
         logger.debug("Index %s created successfully.", self._index_name)
 
-    @log_function_time(print_only=True, debug_only=True)
+    @log_function_time(debug_only=True)
     def delete_index(self) -> bool:
         """Deletes the index.
 
@@ -582,7 +781,7 @@ class OpenSearchIndexClient(OpenSearchClient):
         logger.info("Index %s deleted successfully.", self._index_name)
         return True
 
-    @log_function_time(print_only=True, debug_only=True)
+    @log_function_time(debug_only=True)
     def index_exists(self) -> bool:
         """Checks if the index exists.
 
@@ -594,7 +793,7 @@ class OpenSearchIndexClient(OpenSearchClient):
         """
         return self._client.indices.exists(index=self._index_name)
 
-    @log_function_time(print_only=True, debug_only=True, include_args=True)
+    @log_function_time(debug_only=True, include_args=True)
     def put_mapping(self, mappings: dict[str, Any]) -> None:
         """Updates the index mapping in an idempotent manner.
 
@@ -624,7 +823,31 @@ class OpenSearchIndexClient(OpenSearchClient):
             )
         logger.debug("Successfully put mappings for index %s.", self._index_name)
 
-    @log_function_time(print_only=True, debug_only=True, include_args=True)
+    def get_field_mapping(self, field_name: str) -> dict[str, Any] | None:
+        """Returns the index's mapping of a top-level field, or None when the
+        field is not mapped."""
+        mappings: dict[str, Any] = self._client.indices.get_mapping(
+            index=self._index_name
+        )
+        properties: dict[str, Any] = (
+            mappings.get(self._index_name, {}).get("mappings", {}).get("properties", {})
+        )
+        return properties.get(field_name)
+
+    def get_vector_field_encoder(self, field_name: str) -> dict[str, Any] | None:
+        """Returns the encoder of a knn_vector field's HNSW method.
+
+        Returns None when the field is not mapped or has no encoder.
+        """
+        field: dict[str, Any] | None = self.get_field_mapping(field_name)
+        if field is None:
+            return None
+        encoder: dict[str, Any] | None = (
+            field.get("method", {}).get("parameters", {}).get("encoder")
+        )
+        return encoder
+
+    @log_function_time(debug_only=True, include_args=True)
     def validate_index(self, expected_mappings: dict[str, Any]) -> bool:
         """Validates the index.
 
@@ -704,7 +927,7 @@ class OpenSearchIndexClient(OpenSearchClient):
         logger.debug("Index %s validated successfully.", self._index_name)
         return True
 
-    @log_function_time(print_only=True, debug_only=True, include_args=True)
+    @log_function_time(debug_only=True, include_args=True)
     def update_settings(
         self,
         settings: dict[str, Any],
@@ -735,7 +958,7 @@ class OpenSearchIndexClient(OpenSearchClient):
             )
         logger.debug("Settings of index %s updated successfully.", self._index_name)
 
-    @log_function_time(print_only=True, debug_only=True)
+    @log_function_time(debug_only=True)
     def get_settings(
         self,
         include_defaults: bool = False,
@@ -778,7 +1001,7 @@ class OpenSearchIndexClient(OpenSearchClient):
             "defaults", None
         )
 
-    @log_function_time(print_only=True, debug_only=True)
+    @log_function_time(debug_only=True)
     def open_index(self, timeout: float = DEFAULT_INDEX_SETTINGS_TIMEOUT_S) -> None:
         """Opens the index.
 
@@ -794,7 +1017,7 @@ class OpenSearchIndexClient(OpenSearchClient):
             raise RuntimeError(f"Failed to open index {self._index_name}.")
         logger.debug("Index %s opened successfully.", self._index_name)
 
-    @log_function_time(print_only=True, debug_only=True)
+    @log_function_time(debug_only=True)
     def close_index(self, timeout: float = DEFAULT_INDEX_SETTINGS_TIMEOUT_S) -> None:
         """Closes the index.
 
@@ -811,7 +1034,6 @@ class OpenSearchIndexClient(OpenSearchClient):
         logger.debug("Index %s closed successfully.", self._index_name)
 
     @log_function_time(
-        print_only=True,
         debug_only=True,
         include_args_subset={
             "document": str,
@@ -890,12 +1112,12 @@ class OpenSearchIndexClient(OpenSearchClient):
         logger.debug("Successfully indexed %s.", document_chunk_id)
 
     @log_function_time(
-        print_only=True,
         debug_only=True,
         include_args_subset={
             "documents": len,
             "tenant_state": str,
             "update_if_exists": str,
+            "use_create_only": str,
         },
     )
     def bulk_index_documents(
@@ -903,6 +1125,7 @@ class OpenSearchIndexClient(OpenSearchClient):
         documents: list[DocumentChunk],
         tenant_state: TenantState,
         update_if_exists: bool = False,
+        use_create_only: bool = False,
     ) -> None:
         """Bulk indexes documents.
 
@@ -920,6 +1143,11 @@ class OpenSearchIndexClient(OpenSearchClient):
             update_if_exists: Whether to update the document if it already
                 exists. If False, will raise an exception if the document
                 already exists. Defaults to False.
+            use_create_only: When True, write each chunk with _op_type=create
+                (don't overwrite if it already exists) and treat the resulting
+                409 as benign. The reindex port uses this so a stale backlog
+                write can never clobber a chunk a live/forward writer already
+                owns in FUTURE. Default False leaves the write path unchanged.
 
         Raises:
             Exception: There was an error during the bulk index. This
@@ -934,10 +1162,12 @@ class OpenSearchIndexClient(OpenSearchClient):
         if not documents:
             return
         logger.debug(
-            "Bulk indexing %s documents for tenant %s. update_if_exists=%s.",
+            "Bulk indexing %s documents for tenant %s. update_if_exists=%s "
+            "use_create_only=%s.",
             len(documents),
             tenant_state.tenant_id,
             update_if_exists,
+            use_create_only,
         )
         data = []
         for document in documents:
@@ -948,31 +1178,100 @@ class OpenSearchIndexClient(OpenSearchClient):
                 max_chunk_size=document.max_chunk_size,
             )
             body: dict[str, Any] = document.model_dump(exclude_none=True)
+            # create-only never overwrites: an existing chunk (a live/forward
+            # writer already owns it) comes back as a benign 409.
+            if use_create_only:
+                op_type = "create"
+            else:
+                op_type = "index" if update_if_exists else "create"
             data_for_document: dict[str, Any] = {
                 "_index": self._index_name,
                 "_id": document_chunk_id,
-                "_op_type": "index" if update_if_exists else "create",
+                "_op_type": op_type,
                 "_source": body,
             }
             data.append(data_for_document)
-        # max_retries is the number of times to retry a request if we get a 429.
-        # Explicitly raise on error and exception; we will not attempt retries.
-        successes, _ = bulk(
-            self._client,
-            data,
-            max_retries=3,
-            raise_on_error=True,
-            raise_on_exception=True,
-        )
-        if successes != len(documents):
-            raise OpenSearchIndexError(
-                "OpenSearch reported no errors during bulk index but the number of successful "
-                f"operations ({successes}) does not match the number of documents "
-                f"({len(documents)})."
-            )
-        logger.debug("Successfully bulk indexed %s documents.", len(documents))
 
-    @log_function_time(print_only=True, debug_only=True, include_args=True)
+        started: float = time.monotonic()
+        if use_create_only:
+            # a chunk that already exists is owned by a live/forward writer, so
+            # the port yields with a benign 409 instead of failing the batch
+            successes, errors = bulk(
+                self._client,
+                data,
+                max_retries=3,
+                raise_on_error=False,
+                raise_on_exception=True,
+            )
+            benign_conflicts = self._benign_create_conflict_count(errors)
+        else:
+            # any error fails the batch (the caller may refresh-retry
+            # on the BulkIndexError that bulk raises)
+            try:
+                successes, _ = bulk(
+                    self._client,
+                    data,
+                    max_retries=3,
+                    raise_on_error=True,
+                    raise_on_exception=True,
+                )
+            except BulkIndexError as e:
+                message = (
+                    f"{len(e.errors)} chunk(s) failed to index into {self._index_name}: "
+                    f"{_summarize_write_errors(e.errors)}"
+                )
+                # from None: the cause's text lists every item error. A block
+                # skips the caller's refresh-retry, which cannot succeed.
+                if f"type={_CLUSTER_BLOCK_ERROR_TYPE}" in message:
+                    raise OpenSearchIndexWriteBlockedError(message) from None
+                raise SummarizedBulkIndexError(message, e.errors) from None
+            benign_conflicts = 0
+
+        _report_written_chunks(
+            successes, len(documents) - successes - benign_conflicts, started
+        )
+        if successes + benign_conflicts != len(documents):
+            raise OpenSearchIndexError(
+                f"Bulk index for index {self._index_name}: successful operations ({successes}) "
+                f"plus benign version conflicts ({benign_conflicts}) does not match the number "
+                f"of documents ({len(documents)})."
+            )
+        logger.debug(
+            "Successfully bulk indexed %s documents (%s benign version conflicts).",
+            len(documents),
+            benign_conflicts,
+        )
+
+    def _benign_create_conflict_count(self, errors: list[dict[str, Any]]) -> int:
+        """Count benign 409s from create-only writes (the chunk already exists,
+        so a live/forward writer owns it and the port yields); raise
+        OpenSearchIndexError on any other error.
+
+        opensearch-py exposes no typed model for bulk per-item errors (bulk() ->
+        Any, BulkIndexError.errors -> List[Any]); they are raw {op_type: {...}}
+        dicts, so we read the fields directly. A create-conflict is keyed under
+        "create" (the op_type) and reports status 409 / version_conflict.
+        """
+        benign = 0
+        fatal: list[dict[str, Any]] = []
+        for error in errors:
+            item = error.get("create") or {}
+            err_type = (item.get("error") or {}).get("type", "")
+            if (
+                item.get("status") == HTTPStatus.CONFLICT
+                and err_type == _VERSION_CONFLICT_ERROR_TYPE
+            ):
+                benign += 1
+            else:
+                fatal.append(error)
+        if fatal:
+            raise OpenSearchIndexError(
+                f"Failed to bulk index documents for index {self._index_name}. "
+                f"{len(fatal)} fatal error(s) occurred: {_summarize_write_errors(fatal)}"
+            )
+        return benign
+
+    @log_function_time(debug_only=True, include_args=True)
     def delete_document(self, document_chunk_id: str) -> bool:
         """Deletes a document.
 
@@ -1025,12 +1324,23 @@ class OpenSearchIndexClient(OpenSearchClient):
                     f'Unknown OpenSearch deletion result: "{result_string}".'
                 )
 
-    @log_function_time(print_only=True, debug_only=True)
-    def delete_by_query(self, query_body: dict[str, Any]) -> int:
+    @log_function_time(debug_only=True)
+    def delete_by_query(
+        self,
+        query_body: dict[str, Any],
+        refresh: bool = False,
+        max_docs: int | None = None,
+    ) -> int:
         """Deletes documents by a query.
 
         Args:
             query_body: The body of the query to delete documents by.
+            refresh: Refresh the affected shards once the delete completes, so an
+                immediate follow-up count/search sees the deletions (they are
+                otherwise not visible until the next auto-refresh).
+            max_docs: Delete at most this many matching docs, then return. Bounds a
+                single call so it can't run past the client's HTTP timeout on a huge
+                match set; the caller re-runs until the match set is empty.
 
         Raises:
             Exception: There was an error deleting the documents.
@@ -1042,14 +1352,23 @@ class OpenSearchIndexClient(OpenSearchClient):
             "Trying to delete documents by query for index %s.",
             self._index_name,
         )
-        result = self._client.delete_by_query(index=self._index_name, body=query_body)
+        params: dict[str, Any] = {"index": self._index_name, "body": query_body}
+        if refresh:
+            params["refresh"] = True
+        if max_docs is not None:
+            params["max_docs"] = max_docs
+        try:
+            result = self._client.delete_by_query(**params)
+        except TransportError as e:
+            _raise_summarized_by_query_error(e, self._index_name)
         if result.get("timed_out", False):
             raise RuntimeError(
                 f"Delete by query timed out for index {self._index_name}."
             )
-        if len(result.get("failures", [])) > 0:
+        if failures := result.get("failures"):
             raise RuntimeError(
-                f"Failed to delete some or all of the documents for index {self._index_name}."
+                f"Failed to delete some or all of the documents for index {self._index_name}: "
+                f"{_summarize_write_errors(failures)}"
             )
 
         num_deleted = result.get("deleted", 0)
@@ -1068,8 +1387,58 @@ class OpenSearchIndexClient(OpenSearchClient):
         )
         return num_deleted
 
+    def update_by_query(self, query_body: dict[str, Any]) -> int:
+        """Runs a scripted update on every document matching a query.
+
+        A chunk rewritten while the update runs (a version conflict) is
+        skipped, not retried: the caller must only use this for values that
+        every other writer of the chunk also sets. The index is refreshed
+        afterwards, so a following update-by-query sees this one's writes.
+
+        Raises:
+            Exception: There was an error updating the documents.
+
+        Returns:
+            The number of documents updated.
+        """
+        try:
+            result = self._client.update_by_query(
+                index=self._index_name,
+                body=query_body,
+                refresh=True,
+                conflicts="proceed",
+                request_timeout=_UPDATE_BY_QUERY_TIMEOUT_S,
+            )
+        except TransportError as e:
+            _raise_summarized_by_query_error(e, self._index_name)
+        if result.get("timed_out", False):
+            raise RuntimeError(
+                f"Update by query timed out for index {self._index_name}."
+            )
+        if failures := result.get("failures"):
+            raise RuntimeError(
+                f"Failed to update some or all of the documents for index {self._index_name}: "
+                f"{_summarize_write_errors(failures)}"
+            )
+        return int(result.get("updated", 0))
+
+    def count_by_query(self, query_body: dict[str, Any]) -> int:
+        """Counts documents matching a query for this index (the _count API).
+
+        Used as reclaim's deletion gate (count == 0 means the slice drained), so it
+        fails closed: a partial count from shard failures under-reports and could
+        falsely green-light deletion, so raise instead of trusting it.
+        """
+        result = self._client.count(index=self._index_name, body=query_body)
+        shards = result.get("_shards", {})
+        if shards.get("failed", 0):
+            raise RuntimeError(
+                f"Count for index {self._index_name} hit shard failures ({shards}); "
+                "refusing a partial count as a deletion gate."
+            )
+        return int(result["count"])
+
     @log_function_time(
-        print_only=True,
         debug_only=True,
         include_args_subset={
             "document_chunk_id": str,
@@ -1148,7 +1517,6 @@ class OpenSearchIndexClient(OpenSearchClient):
                 )
 
     @log_function_time(
-        print_only=True,
         debug_only=True,
         include_args_subset={
             "document_chunk_ids": len,
@@ -1160,6 +1528,7 @@ class OpenSearchIndexClient(OpenSearchClient):
         document_chunk_ids: list[str],
         properties_to_update: dict[str, Any],
         ignore_missing: bool = False,
+        surface_document_missing: bool = False,
     ) -> None:
         """Bulk updates OpenSearch document chunks' properties.
 
@@ -1175,6 +1544,10 @@ class OpenSearchIndexClient(OpenSearchClient):
                 (OpenSearch reports a 404 ``document_missing_exception``) are
                 skipped instead of being treated as fatal errors. Defaults to
                 False.
+            surface_document_missing: When True and the only fatal errors are 404
+                document_missing, raise OpenSearchDocumentMissingError instead of
+                OpenSearchUpdateError (FUTURE write during a reindex port).
+                Takes precedence over ``ignore_missing``.
 
         Raises:
             Exception: There was an error during the bulk update.
@@ -1185,6 +1558,8 @@ class OpenSearchIndexClient(OpenSearchClient):
                 by OpenSearch does not match the number of document chunks to
                 update, or there was at least one other kind of fatal error for
                 a particular document chunk.
+            OpenSearchDocumentMissingError: ``surface_document_missing`` was set
+                and the only fatal errors were 404 document_missing.
         """
         if not document_chunk_ids:
             return
@@ -1193,16 +1568,15 @@ class OpenSearchIndexClient(OpenSearchClient):
             len(document_chunk_ids),
             self._index_name,
         )
-        data = []
-        for document_chunk_id in document_chunk_ids:
-            data.append(
-                {
-                    "_index": self._index_name,
-                    "_id": document_chunk_id,
-                    "_op_type": "update",
-                    "doc": properties_to_update,
-                }
-            )
+        data = [
+            {
+                "_index": self._index_name,
+                "_id": document_chunk_id,
+                "_op_type": "update",
+                "doc": properties_to_update,
+            }
+            for document_chunk_id in document_chunk_ids
+        ]
         # max_retries is the number of times to retry a request if we get a 429.
         # We do not raise on error (the default behavior of ``bulk`` is to
         # raise) because we want to attempt to retry certain failed chunks in
@@ -1218,6 +1592,7 @@ class OpenSearchIndexClient(OpenSearchClient):
         )
 
         ignored_missing_count = 0
+        missing_chunk_ids: list[str] = []
         if errors:
             retryable_ids = []
             fatal_errors = []
@@ -1234,17 +1609,30 @@ class OpenSearchIndexClient(OpenSearchClient):
                 err_type = err_obj.get("type", "") if isinstance(err_obj, dict) else ""
 
                 if (
-                    ignore_missing
-                    and status == 404
+                    (ignore_missing or surface_document_missing)
+                    and status == HTTPStatus.NOT_FOUND
                     and err_type == _DOCUMENT_MISSING_ERROR_TYPE
                 ):
-                    logger.debug(
-                        "Document chunk %s not found in index %s during bulk update; "
-                        "ignoring as requested.",
-                        info.get("_id", ""),
-                        self._index_name,
-                    )
-                    ignored_missing_count += 1
+                    if surface_document_missing:
+                        # doc not in this index yet; surface instead of failing
+                        # (FUTURE write during a reindex port)
+                        missing_chunk_id = info.get("_id", "")
+                        if not missing_chunk_id:
+                            raise OpenSearchUpdateError(
+                                "OpenSearch returned a document_missing error when trying to bulk "
+                                f"update document chunks for index {self._index_name}. Error: {error}. "
+                                "The error did not contain an ID however.",
+                            )
+                        missing_chunk_ids.append(missing_chunk_id)
+                    else:
+                        # ignore_missing: skip silently (benign indexing race)
+                        logger.debug(
+                            "Document chunk %s not found in index %s during bulk update; "
+                            "ignoring as requested.",
+                            info.get("_id", ""),
+                            self._index_name,
+                        )
+                        ignored_missing_count += 1
                 elif status >= 500 and err_type in _RETRYABLE_UPDATE_ERROR_TYPES:
                     # We have seen a bug in OpenSearch version 3.4.0 when using
                     # the knn plugin and when derived_source is enabled (the
@@ -1272,8 +1660,9 @@ class OpenSearchIndexClient(OpenSearchClient):
 
             if fatal_errors:
                 raise OpenSearchUpdateError(
-                    f"Failed to bulk update document chunks for index {self._index_name}. At least "
-                    f"one fatal error occurred: {fatal_errors[0]}"
+                    f"Failed to bulk update document chunks for index {self._index_name}. "
+                    f"{len(fatal_errors)} fatal error(s) occurred: "
+                    f"{_summarize_write_errors(fatal_errors)}"
                 )
 
             data = []
@@ -1305,18 +1694,22 @@ class OpenSearchIndexClient(OpenSearchClient):
                 )
             successes += new_successes
 
+        # ignored-missing are subtracted from the expected total; surfaced-
+        # missing are reported separately and not counted as successes.
         expected_successes = len(document_chunk_ids) - ignored_missing_count
-        if successes != expected_successes:
+        if successes + len(missing_chunk_ids) != expected_successes:
             raise OpenSearchUpdateError(
                 f"OpenSearch reported no errors during bulk update but the number of successful "
-                f"operations ({successes}) does not match the number of document chunks "
-                f"({expected_successes})."
+                f"operations ({successes}) plus missing ({len(missing_chunk_ids)}) does not match "
+                f"the number of document chunks ({expected_successes})."
             )
+        if missing_chunk_ids:
+            raise OpenSearchDocumentMissingError(missing_chunk_ids)
         logger.debug(
             "Successfully bulk updated %s document chunks.", len(document_chunk_ids)
         )
 
-    @log_function_time(print_only=True, debug_only=True, include_args=True)
+    @log_function_time(debug_only=True, include_args=True)
     def get_document(self, document_chunk_id: str) -> DocumentChunk:
         """Gets an OpenSearch document chunk.
 
@@ -1357,7 +1750,7 @@ class OpenSearchIndexClient(OpenSearchClient):
         )
         return DocumentChunk.model_validate(document_chunk_source)
 
-    @log_function_time(print_only=True, debug_only=True)
+    @log_function_time(debug_only=True)
     def search(
         self,
         body: dict[str, Any],
@@ -1457,7 +1850,7 @@ class OpenSearchIndexClient(OpenSearchClient):
         )
         return search_hits
 
-    @log_function_time(print_only=True, debug_only=True)
+    @log_function_time(debug_only=True)
     def search_for_document_ids(
         self,
         body: dict[str, Any],
@@ -1555,7 +1948,305 @@ class OpenSearchIndexClient(OpenSearchClient):
         )
         return document_chunk_ids
 
-    @log_function_time(print_only=True, debug_only=True)
+    def open_pit(self, keep_alive: str = PIT_KEEP_ALIVE) -> str:
+        """Opens a point-in-time (PIT) over this index for a consistent scan.
+
+        The PIT pins the index across searches so concurrent writes don't shift
+        the result set. The caller passes the returned id into
+        fetch_chunks_for_doc_ids and releases it with close_pit when done.
+
+        Args:
+            keep_alive: How long the PIT lives between uses; each search extends
+                the lease.
+
+        Raises:
+            RuntimeError: OpenSearch returned no pit_id.
+
+        Returns:
+            The point-in-time id.
+        """
+        response = self._client.create_pit(
+            index=self._index_name, params={"keep_alive": keep_alive}
+        )
+        pit_id = response.get("pit_id")
+        if not pit_id:
+            raise RuntimeError(
+                f"create_pit returned no pit_id for index {self._index_name}."
+            )
+        return pit_id
+
+    def close_pit(self, pit_id: str) -> None:
+        """Releases a PIT. Best-effort — a leaked PIT self-expires after keep_alive.
+
+        Args:
+            pit_id: The point-in-time id to delete.
+        """
+        try:
+            self._client.delete_pit(body={"pit_id": [pit_id]})
+        except NotFoundError:
+            pass
+
+    def fetch_chunks_for_doc_ids(
+        self,
+        pit_id: str,
+        doc_ids: list[str],
+        *,
+        tenant_state: TenantState,
+        search_after: list[object] | None = None,
+        page_size: int = _PIT_SCAN_PAGE_SIZE,
+        keep_alive: str = PIT_KEEP_ALIVE,
+        include_content_vector: bool = False,
+    ) -> tuple[list[DocumentChunkWithoutVectors], list[object] | None, str]:
+        """Fetches one page of regular chunks for a batch of documents from a PIT.
+
+        Filters to regular chunks (max_chunk_size == DEFAULT_MAX_CHUNK_SIZE),
+        sorts by (document_id, chunk_index), and pages with search_after.
+        Vectors are excluded unless include_content_vector, in which case each
+        chunk is a DocumentChunk carrying its stored content vector. If the PIT expired the scan
+        re-opens it and retries once.
+
+        Args:
+            pit_id: The point-in-time id from open_pit.
+            doc_ids: The document ids whose chunks to fetch.
+            tenant_state: The tenant state of the caller. Scopes the scan to one
+                tenant when multitenant.
+            search_after: The sort cursor from the previous page; None for the
+                first page.
+            page_size: Max chunks per page.
+            keep_alive: PIT lease extension applied on each search.
+
+        Raises:
+            OpenSearchServerSideTimeout: The search timed out server-side; the
+                caller should retry the batch.
+            Exception: There was an error searching the index.
+
+        Returns:
+            A tuple of (chunks, next_search_after, pit_id_in_use). next_search_after
+            is None once the batch is exhausted; pit_id_in_use reflects the new PIT
+            when the scan re-opened, so the caller passes it forward.
+        """
+        if not doc_ids:
+            return [], None, pit_id
+
+        # Background scans intentionally skip the user-search metrics/pipeline that
+        # search() applies; we still detect a server-side timeout below so a
+        # truncated page is never mistaken for the end of the scan.
+        try:
+            result = self._client.search(
+                body=self._pit_scan_body(
+                    pit_id,
+                    doc_ids,
+                    search_after,
+                    page_size,
+                    keep_alive,
+                    tenant_state,
+                    include_content_vector,
+                )
+            )
+        except NotFoundError as e:
+            if not self._is_pit_expired(e):
+                raise
+            logger.debug(
+                "PIT %s expired mid-scan for index %s; reopening.",
+                pit_id,
+                self._index_name,
+            )
+            pit_id = self.open_pit(keep_alive)
+            result = self._client.search(
+                body=self._pit_scan_body(
+                    pit_id,
+                    doc_ids,
+                    search_after,
+                    page_size,
+                    keep_alive,
+                    tenant_state,
+                    include_content_vector,
+                )
+            )
+
+        if result.get("timed_out"):
+            # A timed-out page returns partial hits; treating it as a short page
+            # would silently end the scan early, so fail and let the caller retry.
+            raise OpenSearchServerSideTimeout(
+                f"PIT scan of index {self._index_name} timed out server-side."
+            )
+
+        hits: list[dict[str, Any]] = result.get("hits", {}).get("hits", [])
+        chunks: list[DocumentChunkWithoutVectors] = []
+        last_sort: list[object] | None = None
+        for hit in hits:
+            source = hit.get("_source")
+            if not source:
+                raise RuntimeError(
+                    f'Document chunk with ID "{hit.get("_id", "")}" has no data.'
+                )
+            chunks.append(
+                DocumentChunk.model_validate(source)
+                if include_content_vector
+                else DocumentChunkWithoutVectors.model_validate(source)
+            )
+            last_sort = hit.get("sort")
+
+        # A short page means the batch is exhausted; a full page means resume from
+        # the last hit's sort values on the next call.
+        next_search_after = last_sort if len(hits) == page_size else None
+        return chunks, next_search_after, pit_id
+
+    def iter_chunks_for_doc_ids(
+        self,
+        doc_ids: list[str],
+        *,
+        tenant_state: TenantState,
+        page_size: int = _PIT_SCAN_PAGE_SIZE,
+        keep_alive: str = PIT_KEEP_ALIVE,
+        include_content_vector: bool = False,
+    ) -> Iterator[list[DocumentChunkWithoutVectors]]:
+        """Scans regular chunks for a batch of documents, one page at a time.
+
+        Owns the whole PIT lifecycle: opens it, pages with search_after, re-opens
+        transparently on expiry, and always closes it (even if the consumer
+        raises). The preferred entry point so callers can't leak a PIT.
+
+        Args:
+            doc_ids: The document ids whose chunks to scan.
+            tenant_state: The tenant state of the caller. Scopes the scan to one
+                tenant when multitenant.
+            page_size: Max chunks per page.
+            keep_alive: PIT lease extension applied on each search.
+            include_content_vector: Return DocumentChunks with their stored
+                content vector instead of chunks without vectors.
+
+        Yields:
+            One page (list) of chunks at a time.
+        """
+        if not doc_ids:
+            return
+        pit_id = self.open_pit(keep_alive)
+        try:
+            search_after: list[object] | None = None
+            while True:
+                chunks, search_after, pit_id = self.fetch_chunks_for_doc_ids(
+                    pit_id,
+                    doc_ids,
+                    tenant_state=tenant_state,
+                    search_after=search_after,
+                    page_size=page_size,
+                    keep_alive=keep_alive,
+                    include_content_vector=include_content_vector,
+                )
+                if chunks:
+                    yield chunks
+                if search_after is None:
+                    return
+        finally:
+            self.close_pit(pit_id)
+
+    def iter_chunks_with_vectors_for_doc_ids(
+        self,
+        doc_ids: list[str],
+        *,
+        tenant_state: TenantState,
+        page_size: int = _PIT_SCAN_PAGE_SIZE_WITH_VECTORS,
+        keep_alive: str = PIT_KEEP_ALIVE,
+    ) -> Iterator[list[DocumentChunk]]:
+        """iter_chunks_for_doc_ids, with each chunk's stored content vector."""
+        for page in self.iter_chunks_for_doc_ids(
+            doc_ids,
+            tenant_state=tenant_state,
+            page_size=page_size,
+            keep_alive=keep_alive,
+            include_content_vector=True,
+        ):
+            chunks: list[DocumentChunk] = []
+            for chunk in page:
+                if not isinstance(chunk, DocumentChunk):
+                    raise TypeError(
+                        "Bug: chunk scanned with include_content_vector has no vector."
+                    )
+                chunks.append(chunk)
+            yield chunks
+
+    def _pit_scan_body(
+        self,
+        pit_id: str,
+        doc_ids: list[str],
+        search_after: list[object] | None,
+        page_size: int,
+        keep_alive: str,
+        tenant_state: TenantState,
+        include_content_vector: bool = False,
+    ) -> dict[str, Any]:
+        """Builds the PIT search body for one page.
+
+        No index= is sent — the PIT pins the index; keep_alive in the pit block
+        extends the lease on every page.
+        """
+        filter_clauses: list[dict[str, Any]] = [
+            {"terms": {DOCUMENT_ID_FIELD_NAME: doc_ids}},
+            # OpenSearch holds no large/mini chunks today, so this
+            # matches everything; kept as a guard if that changes
+            {"term": {MAX_CHUNK_SIZE_FIELD_NAME: DEFAULT_MAX_CHUNK_SIZE}},
+        ]
+        # Only the _id carries a tenant prefix, so the document_id filter alone would
+        # match other tenants' chunks.
+        if tenant_state.multitenant:
+            filter_clauses.append(
+                {"term": {TENANT_ID_FIELD_NAME: {"value": tenant_state.tenant_id}}}
+            )
+        body: dict[str, Any] = {
+            "pit": {"id": pit_id, "keep_alive": keep_alive},
+            "size": page_size,
+            "_source": {
+                "excludes": (
+                    [TITLE_VECTOR_FIELD_NAME]
+                    if include_content_vector
+                    else [CONTENT_VECTOR_FIELD_NAME, TITLE_VECTOR_FIELD_NAME]
+                )
+            },
+            "query": {"bool": {"filter": filter_clauses}},
+            "sort": [
+                {DOCUMENT_ID_FIELD_NAME: "asc"},
+                {CHUNK_INDEX_FIELD_NAME: "asc"},
+            ],
+        }
+        if search_after is not None:
+            body["search_after"] = search_after
+        return body
+
+    @staticmethod
+    def _is_pit_expired(error: NotFoundError) -> bool:
+        """True if the 404 is an expired/deleted PIT (search_context_missing).
+
+        The type can be nested under root_cause, so match the stringified body.
+        """
+        return _SEARCH_CONTEXT_MISSING_ERROR_TYPE in str(
+            getattr(error, "info", "")  # ods: ignore[getattr]
+        ) or _SEARCH_CONTEXT_MISSING_ERROR_TYPE in str(error)
+
+    def get_existing_chunk_ids(self, chunk_ids: list[str]) -> set[str]:
+        """Returns the subset of `chunk_ids` that exist in the index.
+
+        Uses the OpenSearch mget API, which fetches documents by _id in one request
+        and, unlike a search, sees writes that have not been refreshed yet. Raises on
+        transport errors rather than returning an empty set.
+        """
+        if not chunk_ids:
+            return set()
+
+        found: set[str] = set()
+        for start in range(0, len(chunk_ids), _MGET_BATCH_SIZE):
+            batch = chunk_ids[start : start + _MGET_BATCH_SIZE]
+            response = self._client.mget(
+                index=self._index_name,
+                body={"ids": batch},
+                _source=False,
+            )
+            found.update(
+                doc["_id"] for doc in response.get("docs", []) if doc.get("found")
+            )
+        return found
+
+    @log_function_time(debug_only=True)
     def refresh_index(self) -> None:
         """Refreshes the index to make recent changes searchable.
 

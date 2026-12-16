@@ -1,6 +1,47 @@
 import { parsePacket } from "@/app/craft/utils/parsePacket";
 
 describe("parsePacket", () => {
+  describe("committed turn completion", () => {
+    const event = {
+      type: "turn_completed",
+      session_id: "session",
+      turn_id: "turn",
+      turn_index: 2,
+      status: "SUCCEEDED",
+      error_detail: null,
+    };
+
+    it.each(["SUCCEEDED", "FAILED", "CANCELLED"])(
+      "accepts the terminal %s outcome",
+      (status) => {
+        expect(parsePacket({ ...event, status })).toEqual({
+          type: "turn_completed",
+          turn: {
+            session_id: "session",
+            turn_id: "turn",
+            turn_index: 2,
+            status,
+            error_detail: null,
+          },
+        });
+      }
+    );
+
+    it.each([
+      { status: "RUNNING" },
+      { status: "QUEUED" },
+      { session_id: "" },
+      { turn_id: null },
+      { turn_index: -1 },
+      { turn_index: 1.5 },
+      { error_detail: 404 },
+    ])("ignores malformed or nonterminal completion %j", (invalid) => {
+      expect(parsePacket({ ...event, ...invalid })).toEqual({
+        type: "unknown",
+      });
+    });
+  });
+
   it("parses raw opencode thought chunks that carry the event type in sessionUpdate", () => {
     expect(
       parsePacket({
@@ -139,4 +180,71 @@ describe("parsePacket", () => {
         "task_id: child-session-1 (for resuming to continue this task if needed)\n\n<task_result>done</task_result>",
     });
   });
+
+  it("parses connect-app requests with their correlation id and app ID", () => {
+    expect(
+      parsePacket({
+        type: "connect_app_request",
+        request_id: "req-1",
+        external_app_id: 17,
+        reason: "to schedule events",
+      })
+    ).toEqual({
+      type: "connect_app_request",
+      requestId: "req-1",
+      externalAppId: 17,
+      reason: "to schedule events",
+    });
+  });
+
+  it.each([undefined, null, 0, -1, 1.5, Number.NaN, "17"])(
+    "rejects connect-app requests with invalid app ID %p",
+    (externalAppId) => {
+      expect(
+        parsePacket({
+          type: "connect_app_request",
+          request_id: "req-1",
+          external_app_id: externalAppId,
+        })
+      ).toEqual({ type: "unknown" });
+    }
+  );
+
+  it("parses context_usage from persisted (snake_case) and live (camelCase) shapes", () => {
+    expect(parsePacket({ type: "context_usage", used_tokens: 15526 })).toEqual({
+      type: "context_usage",
+      usedTokens: 15526,
+    });
+
+    expect(parsePacket({ type: "context_usage", usedTokens: 42 })).toEqual({
+      type: "context_usage",
+      usedTokens: 42,
+    });
+  });
+
+  it("parses compaction packets, defaulting a missing summary to null", () => {
+    expect(
+      parsePacket({ type: "compaction", summary: "Recap of earlier work" })
+    ).toEqual({ type: "compaction", summary: "Recap of earlier work" });
+    expect(parsePacket({ type: "compaction" })).toEqual({
+      type: "compaction",
+      summary: null,
+    });
+  });
+});
+
+it("decodes typed text part metadata including empty snapshots", () => {
+  const packet = {
+    type: "agent_message_chunk",
+    content: { type: "text", text: "delta" },
+  };
+  expect(
+    parsePacket({ ...packet, _meta: { partId: "p", snapshotText: "" } })
+  ).toMatchObject({ part: { partId: "p", snapshotText: "" } });
+  expect(
+    parsePacket({ ...packet, _meta: { partId: "p", snapshotText: 12 } })
+  ).toMatchObject({ part: { partId: "p" } });
+  expect(
+    parsePacket({ ...packet, _meta: { partId: 12, snapshotText: "text" } })
+  ).not.toHaveProperty("part");
 });

@@ -25,32 +25,29 @@ on the task class so no real broker is needed.
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
-from unittest.mock import MagicMock
-from unittest.mock import patch
-from unittest.mock import PropertyMock
+from unittest.mock import MagicMock, PropertyMock, patch
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from onyx.background.celery.tasks.user_file_processing.tasks import _user_file_lock_key
 from onyx.background.celery.tasks.user_file_processing.tasks import (
+    _user_file_lock_key,
     _user_file_queued_key,
-)
-from onyx.background.celery.tasks.user_file_processing.tasks import (
     check_user_file_processing,
-)
-from onyx.background.celery.tasks.user_file_processing.tasks import (
     process_single_user_file,
 )
-from onyx.configs.constants import CELERY_USER_FILE_PROCESSING_TASK_EXPIRES
-from onyx.configs.constants import OnyxCeleryQueues
-from onyx.configs.constants import OnyxCeleryTask
-from onyx.configs.constants import USER_FILE_PROCESSING_MAX_QUEUE_DEPTH
-from onyx.db.enums import UserFileStatus
-from onyx.db.models import UserFile
+from onyx.configs.constants import (
+    CELERY_USER_FILE_PROCESSING_TASK_EXPIRES,
+    USER_FILE_PROCESSING_MAX_QUEUE_DEPTH,
+    OnyxCeleryQueues,
+    OnyxCeleryTask,
+)
 from onyx.redis.redis_pool import get_redis_client
 from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
-from tests.external_dependency_unit.conftest import create_test_user
+from tests.external_dependency_unit.conftest import (
+    create_processing_user_file,
+    create_test_user,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -59,22 +56,6 @@ from tests.external_dependency_unit.conftest import create_test_user
 _PATCH_QUEUE_LEN = (
     "onyx.background.celery.tasks.user_file_processing.tasks.celery_get_queue_length"
 )
-
-
-def _create_processing_user_file(db_session: Session, user_id: object) -> UserFile:
-    """Insert a UserFile in PROCESSING status and return it."""
-    uf = UserFile(
-        id=uuid4(),
-        user_id=user_id,
-        file_id=f"test_file_{uuid4().hex[:8]}",
-        name=f"test_{uuid4().hex[:8]}.txt",
-        file_type="text/plain",
-        status=UserFileStatus.PROCESSING,
-    )
-    db_session.add(uf)
-    db_session.commit()
-    db_session.refresh(uf)
-    return uf
 
 
 @contextmanager
@@ -118,7 +99,7 @@ class TestQueueDepthBackpressure:
     ) -> None:
         """When the queue depth exceeds the limit the beat cycle is skipped."""
         user = create_test_user(db_session, "bp_user")
-        _create_processing_user_file(db_session, user.id)
+        create_processing_user_file(db_session, user.id)
 
         mock_app = MagicMock()
 
@@ -129,7 +110,7 @@ class TestQueueDepthBackpressure:
             ),
         ):
             check_user_file_processing.run(
-                tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
+                tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE  # ty: ignore[invalid-argument-type]
             )
 
         mock_app.send_task.assert_not_called()
@@ -145,7 +126,7 @@ class TestPerFileGuardKey:
     ) -> None:
         """A file whose guard key is already set in Redis is skipped."""
         user = create_test_user(db_session, "guard_user")
-        uf = _create_processing_user_file(db_session, user.id)
+        uf = create_processing_user_file(db_session, user.id)
 
         redis_client = get_redis_client(
             tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
@@ -161,7 +142,7 @@ class TestPerFileGuardKey:
                 patch(_PATCH_QUEUE_LEN, return_value=0),
             ):
                 check_user_file_processing.run(
-                    tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
+                    tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE  # ty: ignore[invalid-argument-type]
                 )
 
             # send_task must not have been called with this specific file's ID
@@ -180,7 +161,7 @@ class TestPerFileGuardKey:
     ) -> None:
         """After a file is enqueued its guard key is present in Redis with a TTL."""
         user = create_test_user(db_session, "guard_set_user")
-        uf = _create_processing_user_file(db_session, user.id)
+        uf = create_processing_user_file(db_session, user.id)
 
         redis_client = get_redis_client(
             tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
@@ -196,7 +177,7 @@ class TestPerFileGuardKey:
                 patch(_PATCH_QUEUE_LEN, return_value=0),
             ):
                 check_user_file_processing.run(
-                    tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
+                    tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE  # ty: ignore[invalid-argument-type]
                 )
 
             assert redis_client.exists(guard_key), (
@@ -220,7 +201,7 @@ class TestTaskExpiry:
     ) -> None:
         """send_task is called with the correct queue, task name, and expires."""
         user = create_test_user(db_session, "expires_user")
-        uf = _create_processing_user_file(db_session, user.id)
+        uf = create_processing_user_file(db_session, user.id)
 
         redis_client = get_redis_client(
             tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
@@ -236,7 +217,7 @@ class TestTaskExpiry:
                 patch(_PATCH_QUEUE_LEN, return_value=0),
             ):
                 check_user_file_processing.run(
-                    tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
+                    tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE  # ty: ignore[invalid-argument-type]
                 )
 
             # At least one task should have been submitted (for our file)
@@ -290,8 +271,8 @@ class TestWorkerClearsGuardKey:
 
         try:
             process_single_user_file.run(
-                user_file_id=user_file_id,
-                tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE,
+                user_file_id=user_file_id,  # ty: ignore[invalid-argument-type]
+                tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE,  # ty: ignore[invalid-argument-type]
             )
         finally:
             if processing_lock.owned():

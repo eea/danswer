@@ -28,7 +28,7 @@ export function clearDraft(key: string) {
   }
 }
 
-function defaultIsEmpty(value: unknown): boolean {
+function defaultIsEmpty<T>(value: T): boolean {
   if (value == null) return true;
   if (typeof value === "string") return value.trim().length === 0;
   return false;
@@ -45,7 +45,7 @@ export interface UseDraftReturn<T> {
   // Distinguishes "not read yet" from "read, nothing there".
   loaded: boolean;
   hasDraft: boolean;
-  // Debounced; empty values remove the key.
+  // Debounced unless debounceMs is zero; empty values remove the key.
   save: (value: T) => void;
   // Removes immediately and cancels any pending write.
   clear: () => void;
@@ -63,7 +63,10 @@ export function useDraft<T>({
   );
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isEmptyRef = useRef(isEmpty);
-  isEmptyRef.current = isEmpty;
+
+  useEffect(() => {
+    isEmptyRef.current = isEmpty;
+  }, [isEmpty]);
 
   useEffect(() => {
     const storage = getStorage();
@@ -93,7 +96,7 @@ export function useDraft<T>({
   const save = useCallback(
     (value: T) => {
       if (timerRef.current !== null) clearTimeout(timerRef.current);
-      timerRef.current = setTimeout(() => {
+      const write = () => {
         timerRef.current = null;
         const storage = getStorage();
         if (!storage) return;
@@ -106,7 +109,9 @@ export function useDraft<T>({
         } catch {
           // ignore
         }
-      }, debounceMs);
+      };
+      if (debounceMs === 0) write();
+      else timerRef.current = setTimeout(write, debounceMs);
     },
     [key, debounceMs]
   );
@@ -122,7 +127,7 @@ export function useDraft<T>({
 
   const loaded = entry !== null && entry.key === key;
   const draft = loaded ? entry.draft : null;
-  const hasDraft = draft !== null && !isEmptyRef.current(draft);
+  const hasDraft = draft !== null && !isEmpty(draft);
 
   return { draft, loaded, hasDraft, save, clear };
 }

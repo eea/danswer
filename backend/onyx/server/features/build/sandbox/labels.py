@@ -1,5 +1,7 @@
 LABEL_SANDBOX_ID = "onyx.app/sandbox-id"
 LABEL_TENANT_ID = "onyx.app/tenant-id"
+# Creation attempt. Cleanup compares it with the database owner before deletion.
+LABEL_PROVISIONING_ATTEMPT = "onyx.app/provisioning-attempt"
 LABEL_K8S_COMPONENT = "app.kubernetes.io/component"
 LABEL_K8S_COMPONENT_SANDBOX = "sandbox"
 LABEL_K8S_MANAGED_BY = "app.kubernetes.io/managed-by"
@@ -10,3 +12,5 @@ LABEL_K8S_MANAGED_BY_ONYX = "onyx"
 # onto every sandbox container it creates.
 LABEL_DOCKER_COMPONENT = "onyx.app/component"
 LABEL_DOCKER_COMPONENT_SANDBOX = "craft-sandbox"
+LABEL_DOCKER_NETWORK = "onyx.app/sandbox-network"
+LABEL_K8S_COMPONENT_AUTH = "sandbox-opencode-auth"

@@ -17,13 +17,13 @@ import pytest
 from sqlalchemy.orm import Session
 
 from onyx.db.enums import IndexingStatus
-from onyx.db.models import ConnectorCredentialPair
-from onyx.db.models import IndexAttempt
-from onyx.file_store.staging import reap_prior_attempt_staged_files
-from onyx.file_store.staging import stage_raw_file
+from onyx.db.models import ConnectorCredentialPair, IndexAttempt
+from onyx.file_store.staging import reap_prior_attempt_staged_files, stage_raw_file
 from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
-from tests.external_dependency_unit.indexing_helpers import cleanup_cc_pair
-from tests.external_dependency_unit.indexing_helpers import make_cc_pair
+from tests.external_dependency_unit.indexing_helpers import (
+    cleanup_cc_pair,
+    make_cc_pair,
+)
 
 
 @pytest.fixture
@@ -122,7 +122,6 @@ def test_sweep_skips_files_owned_by_non_terminal_attempt(
         current_attempt_id=current.id,
         cc_pair_id=cc_pair.id,
         tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE,
-        db_session=db_session,
     )
 
     # Only the terminal attempt's file should have been reaped.
@@ -184,7 +183,6 @@ def test_sweep_skips_files_owned_by_not_started_attempt(
         current_attempt_id=current.id,
         cc_pair_id=cc_pair.id,
         tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE,
-        db_session=db_session,
     )
 
     assert deleted_count == 0
@@ -236,7 +234,6 @@ def test_sweep_reaps_orphan_with_no_owning_attempt(
         current_attempt_id=current.id,
         cc_pair_id=cc_pair.id,
         tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE,
-        db_session=db_session,
     )
 
     assert deleted_count == 1

@@ -1,22 +1,23 @@
 import re
 import time
 from collections.abc import Iterator
-from datetime import datetime
-from datetime import timedelta
-from datetime import timezone
-from typing import Any
-from typing import IO
+from datetime import datetime, timedelta, timezone
+from typing import IO, Any
 from unittest.mock import patch
 
 import pytest
 
-from onyx.connectors.braintrust.connector import BraintrustCheckpoint
-from onyx.connectors.braintrust.connector import BraintrustConnector
-from onyx.connectors.models import ConnectorFailure
-from onyx.connectors.models import Document
-from onyx.connectors.models import HierarchyNode
-from onyx.connectors.models import TabularSection
-from onyx.connectors.models import TextSection
+from onyx.connectors.braintrust.connector import (
+    BraintrustCheckpoint,
+    BraintrustConnector,
+)
+from onyx.connectors.models import (
+    ConnectorFailure,
+    Document,
+    HierarchyNode,
+    TabularSection,
+    TextSection,
+)
 
 _PROJECT = {"id": "proj-1", "name": "agent-wiki"}
 _PROMPT = {
@@ -27,7 +28,7 @@ _PROMPT = {
     "description": "Resolves merge conflicts",
     "created": "2026-06-01T00:00:00Z",
     "prompt_data": {
-        "options": {"model": "gpt-5"},
+        "options": {"model": "gpt-6-sol"},
         "prompt": {
             "messages": [{"role": "system", "content": "You resolve conflicts."}]
         },
