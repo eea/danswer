@@ -30,6 +30,7 @@ ENV HF_HOME="/usr/share/huggingface" \
 # HF_HUB_OFFLINE=0 override: the ENV above intentionally forces offline mode for the
 # running container, but this build step needs network access to populate the cache
 # it enables offline mode for.
+COPY ./tiktoken_cache/9b5ad71b2ce5302211f9c61530b329a4922fc6a4 /usr/share/tiktoken_cache/9b5ad71b2ce5302211f9c61530b329a4922fc6a4
 RUN mkdir -p "$HF_HOME" "$TIKTOKEN_CACHE_DIR" && \
     HF_HUB_OFFLINE=0 python -c "from tokenizers import Tokenizer; \
 Tokenizer.from_pretrained('nomic-ai/nomic-embed-text-v1')" && \

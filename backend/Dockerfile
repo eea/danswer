@@ -196,6 +196,9 @@ RUN --mount=type=secret,id=build_ca_bundle \
     python -c "from tokenizers import Tokenizer; \
 Tokenizer.from_pretrained('ibm-granite/granite-embedding-97m-multilingual-r2', revision='835ad14087e140460703cf0fae09f97d469d65c2')"
 
+# EEA: pre-populate tiktoken cl100k_base cache so restricted-egress builds avoid openaipublic.blob.core.windows.net
+COPY ./tiktoken_cache/9b5ad71b2ce5302211f9c61530b329a4922fc6a4 /tmp/data-gym-cache/9b5ad71b2ce5302211f9c61530b329a4922fc6a4
+
 # Pre-downloading tiktoken for setups with limited egress
 RUN --mount=type=secret,id=build_ca_bundle \
     if [ -f /run/secrets/build_ca_bundle ]; then \
