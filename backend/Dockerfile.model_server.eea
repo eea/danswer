@@ -42,8 +42,8 @@ SentenceTransformer(model_name_or_path='nomic-ai/nomic-embed-text-v1', trust_rem
     python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')" && \
     chown -R 1001:1001 "$HF_HOME" "$TIKTOKEN_CACHE_DIR"
 
+USER onyx
+
 # Fail the build (not a prod pod at 3am) if the offline load doesn't actually work.
 RUN python -c "from sentence_transformers import SentenceTransformer; \
 SentenceTransformer(model_name_or_path='nomic-ai/nomic-embed-text-v1', trust_remote_code=True);"
-
-USER onyx

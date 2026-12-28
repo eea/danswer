@@ -61,7 +61,7 @@ pipeline {
               // HF cache bake on top. Only the overlay image gets pushed.
               try {
                 dir('backend') {
-                  baseImage = docker.build("$registry:$tagNameB-base", "-f Dockerfile --no-cache .")
+                  baseImage = docker.build("$registry:$tagNameB-base", "-f Dockerfile --target runtime --no-cache .")
                   dockerImage = docker.build("$registry:$tagNameB", "-f Dockerfile.eea --build-arg BASE_IMAGE=$registry:$tagNameB-base --no-cache .")
                   docker.withRegistry( '', 'eeajenkins' ) {
                   dockerImage.push()

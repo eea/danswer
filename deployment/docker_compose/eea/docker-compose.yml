@@ -4,6 +4,7 @@ services:
     build:
       context: ../../../backend
       dockerfile: Dockerfile
+      target: runtime
       args:
         - ENABLE_CRAFT=${ENABLE_CRAFT:-false}
     command: >
@@ -125,6 +126,7 @@ services:
     build:
       context: ../../../backend
       dockerfile: Dockerfile
+      target: runtime
       args:
         - ENABLE_CRAFT=${ENABLE_CRAFT:-false}
     command: >

@@ -9,7 +9,7 @@
 # pull-through cache (<account>.dkr.ecr.us-east-2.amazonaws.com/docker-hub) to avoid Docker
 # Hub rate limits. Declared before the first FROM so it applies to every base image below.
 ARG BASE_IMAGE_REGISTRY=docker.io
-FROM ${BASE_IMAGE_REGISTRY}/library/python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS builder
+FROM ${BASE_IMAGE_REGISTRY}/library/python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.11.25@sha256:1e3808aa9023d0980e7c15b1fa7c1ac16ff35925780cf5c459858b2d693f01a9 /uv /uvx /bin/
 
@@ -58,7 +58,7 @@ RUN --mount=type=secret,id=build_ca_bundle \
 # The actual shipped image. Installs only runtime system libraries and copies the already-built
 # Python packages from the builder stage.
 ####################################################################################################
-FROM ${BASE_IMAGE_REGISTRY}/library/python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS os
+FROM ${BASE_IMAGE_REGISTRY}/library/python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS os
 
 # Install runtime system dependencies only (no build toolchain). This stage is
 # everything the shipped image holds outside the lockfiles, so the audit gate
@@ -107,6 +107,8 @@ RUN --mount=type=bind,source=requirements/default.txt,target=/requirements.txt \
     apt-get remove -y --allow-remove-essential perl-base && \
     apt-get autoremove -y && \
     playwright install-deps chromium && \
+    apt-get remove -y xvfb libcups2t64 && \
+    apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/* && \
     apt-get clean
 
@@ -158,9 +160,9 @@ ENV ONYX_RUNNING_IN_DOCKER="true" \
 # Create non-root user for security best practices
 RUN groupadd -g 1001 onyx && \
     useradd -u 1001 -g onyx -m -s /bin/bash onyx && \
-    mkdir -p /var/log/onyx && \
+    mkdir -p /var/log/onyx /app/.cache/huggingface /usr/share/tiktoken_cache /home/onyx && \
     chmod 755 /var/log/onyx && \
-    chown onyx:onyx /var/log/onyx
+    chown -R onyx:onyx /var/log/onyx /app/.cache/huggingface /usr/share/tiktoken_cache /home/onyx
 
 # Copy the compiled Python packages and only the console scripts our services launch (api server,
 # celery workers/beat, alembic migrations, supervisord, Playwright). Both stages share the same base
@@ -176,7 +178,17 @@ COPY --from=builder \
     /usr/local/bin/playwright \
     /usr/local/bin/
 
-RUN ln -s /usr/local/bin/supervisord /usr/bin/supervisord
+RUN ln -s /usr/local/bin/supervisord /usr/bin/supervisord && \
+    rm -rf /usr/local/lib/python3.13/site-packages/pip \
+           /usr/local/lib/python3.13/site-packages/pip-*.dist-info \
+           /usr/local/lib/python3.13/ensurepip \
+           /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.13
+
+ENV HOME="/home/onyx" \
+    TMPDIR="/tmp" \
+    XDG_CACHE_HOME="/tmp/.cache" \
+    HF_HOME="/app/.cache/huggingface" \
+    TIKTOKEN_CACHE_DIR="/usr/share/tiktoken_cache"
 
 # Pre-downloading models for setups with limited egress
 RUN --mount=type=secret,id=build_ca_bundle \
@@ -197,7 +209,7 @@ RUN --mount=type=secret,id=build_ca_bundle \
 Tokenizer.from_pretrained('ibm-granite/granite-embedding-97m-multilingual-r2', revision='835ad14087e140460703cf0fae09f97d469d65c2')"
 
 # EEA: pre-populate tiktoken cl100k_base cache so restricted-egress builds avoid openaipublic.blob.core.windows.net
-COPY ./tiktoken_cache/9b5ad71b2ce5302211f9c61530b329a4922fc6a4 /tmp/data-gym-cache/9b5ad71b2ce5302211f9c61530b329a4922fc6a4
+COPY --chown=onyx:onyx ./tiktoken_cache/9b5ad71b2ce5302211f9c61530b329a4922fc6a4 /usr/share/tiktoken_cache/9b5ad71b2ce5302211f9c61530b329a4922fc6a4
 
 # Pre-downloading tiktoken for setups with limited egress
 RUN --mount=type=secret,id=build_ca_bundle \
@@ -205,7 +217,8 @@ RUN --mount=type=secret,id=build_ca_bundle \
         export REQUESTS_CA_BUNDLE=/run/secrets/build_ca_bundle; \
     fi && \
     python -c "import tiktoken; \
-tiktoken.get_encoding('cl100k_base')"
+tiktoken.get_encoding('cl100k_base')" && \
+    chown -R onyx:onyx /app/.cache/huggingface /usr/share/tiktoken_cache /home/onyx
 
 # Set up application files
 WORKDIR /app
@@ -256,6 +269,8 @@ ENV ONYX_COMMIT_SHA=${ONYX_COMMIT_SHA} \
 # Placed after all RUN steps so build-time processes are unaffected.
 ENV LD_PRELOAD=libjemalloc.so.2
 
+USER onyx
+
 # Default command which does nothing
 # This container is used by api server and background which specify their own CMD
 ENTRYPOINT ["/usr/bin/tini", "--"]
@@ -274,6 +289,8 @@ CMD ["tail", "-f", "/dev/null"]
 # --target runtime (release and CI workflows and the docker-compose build blocks all do).
 ####################################################################################################
 FROM runtime AS dev
+
+USER root
 
 RUN apt-get update && \
     apt-get install -y \

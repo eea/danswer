@@ -7,8 +7,8 @@ ARG BASE_IMAGE_REGISTRY=docker.io
 # no extra registry access. CI overrides both with the matching Docker Hardened Images from
 # dhi.io, which need a Docker account with DHI catalog access.
 # Refresh a digest with: docker buildx imagetools inspect <image reference>
-ARG NODE_BUILDER_IMAGE=${BASE_IMAGE_REGISTRY}/library/node:24-trixie-slim@sha256:0820eaa85e07d0490446dd01d14707e17e6108a36988cf374899cd057eb3812d
-ARG NODE_RUNTIME_IMAGE=${BASE_IMAGE_REGISTRY}/library/node:24-trixie-slim@sha256:0820eaa85e07d0490446dd01d14707e17e6108a36988cf374899cd057eb3812d
+ARG NODE_BUILDER_IMAGE=${BASE_IMAGE_REGISTRY}/library/node:24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6
+ARG NODE_RUNTIME_IMAGE=${BASE_IMAGE_REGISTRY}/library/node:24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6
 
 # bun binary source, in its own stage because buildx only expands the registry ARG in a FROM,
 # not in `COPY --from=`. Use the glibc (Debian) build so it runs on the glibc node images.
@@ -117,7 +117,23 @@ founders@onyx.app for more information. Please visit https://github.com/onyx-dot
 
 WORKDIR /app
 
-# Not needed, set by compose
+# EEA: patch OS CVEs, drop unused perl-base and runtime package managers (npm/npx/corepack/yarn)
+# that are not used by `node server.js`, and pre-create writable Next.js cache dir.
+RUN apt-get update && \
+    apt-get upgrade -y && \
+    apt-get remove -y --allow-remove-essential perl-base && \
+    apt-get autoremove -y && \
+    rm -rf /var/lib/apt/lists/* \
+           /usr/local/lib/node_modules/npm \
+           /usr/local/bin/npm \
+           /usr/local/bin/npx \
+           /usr/local/bin/corepack \
+           /opt/yarn* \
+           /usr/local/bin/yarn \
+           /usr/local/bin/yarnpkg && \
+    apt-get clean && \
+    mkdir -p /app/.next/cache && \
+    chown -R node:node /app/.next/cache
 # ENV NODE_ENV production
 
 # Disable automatic telemetry collection
@@ -188,7 +204,8 @@ ENV ONYX_VERSION=${ONYX_VERSION}
 # Next.js standalone server.js reads HOSTNAME to decide what to bind to.
 # Docker auto-sets HOSTNAME to the container ID, which makes Next bind to that
 # name only — breaking loopback healthchecks. Force 0.0.0.0 instead.
-ENV HOSTNAME="0.0.0.0"
+ENV HOSTNAME="0.0.0.0" \
+    TMPDIR="/tmp"
 
 # Don't run production as root. The DHI runtime already defaults to this user; the default
 # slim image does not.

@@ -23,6 +23,8 @@
 ARG BASE_IMAGE=onyx-backend-base:local
 FROM ${BASE_IMAGE}
 
+USER root
+
 ENV HF_HOME="/usr/share/huggingface" \
     HF_HUB_OFFLINE="1" \
     TIKTOKEN_CACHE_DIR="/usr/share/tiktoken_cache"
@@ -34,7 +36,10 @@ COPY ./tiktoken_cache/9b5ad71b2ce5302211f9c61530b329a4922fc6a4 /usr/share/tiktok
 RUN mkdir -p "$HF_HOME" "$TIKTOKEN_CACHE_DIR" && \
     HF_HUB_OFFLINE=0 python -c "from tokenizers import Tokenizer; \
 Tokenizer.from_pretrained('nomic-ai/nomic-embed-text-v1')" && \
-    python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
+    python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')" && \
+    chown -R 1001:1001 "$HF_HOME" "$TIKTOKEN_CACHE_DIR"
+
+USER onyx
 
 # Fail the build (not a prod pod at 3am) if the offline load doesn't actually work.
 # tiktoken has no offline flag to force here, so this only re-proves the HF side;
