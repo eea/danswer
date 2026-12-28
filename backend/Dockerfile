@@ -104,11 +104,13 @@ RUN --mount=type=bind,source=requirements/default.txt,target=/requirements.txt \
     fi && \
     pip install --no-cache-dir --no-deps "playwright==$(sed -n 's/^playwright==\([^ \\]*\).*/\1/p' /requirements.txt)" && \
     playwright install-deps chromium && \
-    apt-get remove -y --allow-remove-essential perl-base && \
-    apt-get autoremove -y && \
+    apt-get purge -y --allow-remove-essential perl-base && \
+    apt-get autoremove --purge -y && \
     playwright install-deps chromium && \
-    apt-get remove -y xvfb libcups2t64 && \
+    apt-get remove -y xvfb libcups2t64 xfonts-scalable && \
     apt-get autoremove -y && \
+    rm -f /var/lib/dpkg/info/x11-common.postrm && \
+    dpkg -l | awk '/^rc/ {print $2}' | xargs -r dpkg --purge && \
     rm -rf /var/lib/apt/lists/* && \
     apt-get clean
 
@@ -133,8 +135,8 @@ extract = lambda data, dest: [ \
     (zf.extract(info, dest), (mode := info.external_attr >> 16) and not stat.S_ISDIR(mode) and os.chmod(dest / info.filename, mode & 0o777)) \
     for zf in [zipfile.ZipFile(io.BytesIO(data))] for info in zf.infolist() \
 ]; \
-chrome_dir = base / 'chromium_headless_shell-1259'; chrome_dir.mkdir(parents=True, exist_ok=True); \
-extract(b''.join(open(p, 'rb').read() for p in sorted(glob.glob('/tmp/playwright_cache/chrome-headless-shell-1259-linux64.zip.part.*'))), chrome_dir); \
+chrome_dir = base / 'chromium_headless_shell-1260'; chrome_dir.mkdir(parents=True, exist_ok=True); \
+extract(b''.join(open(p, 'rb').read() for p in sorted(glob.glob('/tmp/playwright_cache/chrome-headless-shell-1260-linux64.zip.part.*'))), chrome_dir); \
 (chrome_dir / 'INSTALLATION_COMPLETE').touch(); \
 ffmpeg_dir = base / 'ffmpeg-1013'; ffmpeg_dir.mkdir(parents=True, exist_ok=True); \
 extract(open('/tmp/playwright_cache/ffmpeg-1013-linux.zip', 'rb').read(), ffmpeg_dir); \
